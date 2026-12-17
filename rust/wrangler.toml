@@ -53,3 +53,7 @@ SCIM_TOKEN = "change-me"
 # Put GITHUB_CLIENT_SECRET and GITHUB_WEBHOOK_SECRET as Worker secrets.
 # GITHUB_CLIENT_ID = ""
 # The callback URL is <origin>/git/oauth/callback.
+# Secret used to encrypt import source tokens at rest in D1.
+# IMPORT_ENCRYPTION_KEY = ""
+# Maximum issues processed per import job run.
+# IMPORT_BATCH_SIZE = "100"

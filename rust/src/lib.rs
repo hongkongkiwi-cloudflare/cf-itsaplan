@@ -2,6 +2,7 @@ mod access;
 mod auth;
 mod error;
 mod handlers;
+mod secrets;
 mod util;
 
 use std::collections::HashMap;

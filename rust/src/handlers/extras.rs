@@ -1418,7 +1418,7 @@ pub async fn create_import_job(
     let body = body_json(req)?;
     let source = text_field(&body, "source").unwrap_or_else(|| "plane".into());
     let status = "pending";
-    let config = body.clone().to_string();
+    let config = crate::secrets::encrypt_config(env, &body).to_string();
     let id = insert(env, "INSERT INTO import_job (project_id, source, status, config, created_by_user_id) VALUES (?, ?, ?, ?, ?)", &[access.project.id.into(), source.into(), status.into(), config.into(), user.id.clone().into()]).await?;
     let row: ImportJobRow = first(
         env,

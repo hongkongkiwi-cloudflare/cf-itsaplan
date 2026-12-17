@@ -44,6 +44,7 @@ bunx wrangler d1 migrations apply itsaplan --remote
 bunx wrangler deploy
 ```
 
+Set `IMPORT_ENCRYPTION_KEY` as a secret to encrypt stored import credentials.
 Set `ALLOWED_ORIGINS` in `wrangler.toml` to the web origins that may send
 cookie-authenticated requests. The Worker's own origin is always accepted.
 Set `SCIM_TOKEN` to a secret value (`bunx wrangler secret put SCIM_TOKEN`) to
@@ -146,9 +147,12 @@ instance owner with `POST /jobs/run`. Each run executes:
 - due agent schedules: the cron expression is evaluated in UTC, the next run
   time is stored and a queued chat message is created
 - pending import jobs for `plane`, `linear` and `trello` (plus inline JSON
-  payloads with an `issues` array). Imported issues bring their columns,
-  labels, priority and archived flag; comments, attachments, relations and
-  custom fields are not imported yet
+  payloads with an `issues` array). Imported issues bring columns, labels,
+  priority, archived flag, comments, attachments (stored in R2), custom fields
+  and issue relations. Remote fetches follow API pagination cursors; issue
+  processing is batched (`IMPORT_BATCH_SIZE`, default 100) and resumes from
+  `import_job.processed`. Source tokens are encrypted in `import_job.config`
+  when `IMPORT_ENCRYPTION_KEY` is set and are always redacted in responses
 - queued agent chat messages: when `AI_API_KEY` is set, the worker calls an
   OpenAI-compatible `/chat/completions` endpoint (`AI_API_BASE`, default
   `https://api.openai.com/v1`; model from the agent or `AI_MODEL`) with the
@@ -363,8 +367,8 @@ repository are still not ported or are simplified:
   `EMAIL_FROM`, `EMAIL_API_BASE`); Web Push is sent directly to browser push
   services with VAPID. Delivery respects the `emailNotifications` and
   `pushNotifications` preference flags.
-- Import jobs fetch issues, states, labels and columns from Linear, Trello and
-  Plane and create issues, labels and columns; status mapping is simplified
+- Import jobs map Plane, Linear and Trello states to columns with a fixed
+  state-type mapping
 - Chart rendering in the web UI (analytics endpoints return the data)
 - Full MCP tool catalog (the server exposes the core project, issue, comment,
   document and mention tools)

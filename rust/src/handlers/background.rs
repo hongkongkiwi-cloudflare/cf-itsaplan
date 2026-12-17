@@ -668,11 +668,12 @@ async fn process_import_jobs(env: &Env) -> Result<(), crate::error::ApiError> {
     .await?;
     for job in jobs {
         match import_job(env, &job).await {
-            Ok(count) => {
+            Ok((processed, total, done)) => {
+                let status = if done { "completed" } else { "pending" };
                 run(
                     env,
-                    "UPDATE import_job SET status = 'completed', total = ?, processed = ?, error = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
-                    &[count.into(), count.into(), job.id.into()],
+                    "UPDATE import_job SET status = ?, total = ?, processed = ?, error = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+                    &[status.into(), total.into(), processed.into(), job.id.into()],
                 )
                 .await?;
             }
@@ -881,14 +882,70 @@ async fn remote_plane(config: &Value) -> Result<Value, String> {
                         .collect()
                 })
                 .unwrap_or_default();
-            issues.push(json!({
+            let mut entry = json!({
                 "title": title,
                 "description": description,
                 "priority": priority,
                 "columnName": column.as_ref().map(|c| c.1.clone()),
                 "columnId": column.as_ref().map(|c| c.0),
                 "labels": issue_labels,
-            }));
+            });
+            if let Some(iid) = str_field(item, &["id"]) {
+                entry["externalId"] = json!(iid);
+                let list = |value: Value| -> Vec<Value> {
+                    match value {
+                        Value::Array(items) => items,
+                        other => other
+                            .get("results")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default(),
+                    }
+                };
+                if let Ok(value) = http_json(
+                    &format!("{root}/issues/{iid}/comments/?per_page=100"),
+                    Method::Get,
+                    &auth,
+                    None,
+                )
+                .await
+                {
+                    let comments: Vec<Value> = list(value)
+                        .into_iter()
+                        .filter_map(|c| {
+                            let body = str_field(&c, &["comment_stripped", "comment_html", "comment"])?;
+                            Some(json!({
+                                "body": body,
+                                "authorName": str_field(&c, &["actor_detail.name", "created_by_name"]).unwrap_or_default(),
+                                "createdAt": str_field(&c, &["created_at"]),
+                            }))
+                        })
+                        .collect();
+                    entry["comments"] = json!(comments);
+                }
+                if let Ok(value) = http_json(
+                    &format!("{root}/issues/{iid}/attachments/?per_page=100"),
+                    Method::Get,
+                    &auth,
+                    None,
+                )
+                .await
+                {
+                    let attachments: Vec<Value> = list(value)
+                        .into_iter()
+                        .filter_map(|a| {
+                            let url = str_field(&a, &["asset", "url", "file"])?;
+                            Some(json!({
+                                "name": str_field(&a, &["name", "attributes.name"]).unwrap_or_else(|| "attachment".into()),
+                                "url": url,
+                                "contentType": str_field(&a, &["mime_type", "content_type", "attributes.mime_type"]),
+                            }))
+                        })
+                        .collect();
+                    entry["attachments"] = json!(attachments);
+                }
+            }
+            issues.push(entry);
         }
         let next = page
             .get("next_cursor")
@@ -977,7 +1034,7 @@ async fn remote_linear(config: &Value) -> Result<Value, String> {
     let mut cursor: Option<String> = None;
     for _ in 0..10 {
         let body = json!({
-            "query": "query Issues($filter: IssueFilter!, $after: String) { issues(first: 100, after: $after, filter: $filter) { nodes { id title description priority trashed state { id name type } labels { nodes { id name } } } pageInfo { hasNextPage endCursor } } }",
+            "query": "query Issues($filter: IssueFilter!, $after: String) { issues(first: 100, after: $after, filter: $filter) { nodes { id identifier title description priority trashed state { id name type } labels { nodes { id name } } comments(first: 50) { nodes { body createdAt user { name } } } attachments(first: 20) { nodes { title url } } relations(first: 20) { nodes { type relatedIssue { identifier } } } } pageInfo { hasNextPage endCursor } } }",
             "variables": { "filter": filter, "after": cursor }
         })
         .to_string();
@@ -1028,6 +1085,55 @@ async fn remote_linear(config: &Value) -> Result<Value, String> {
                         .collect()
                 })
                 .unwrap_or_default();
+            let comments: Vec<Value> = node
+                .get("comments")
+                .and_then(|c| c.get("nodes"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| {
+                            let body = str_field(c, &["body"])?;
+                            Some(json!({
+                                "body": body,
+                                "authorName": c.get("user").and_then(|u| u.get("name")).and_then(|v| v.as_str()).unwrap_or(""),
+                                "createdAt": str_field(c, &["createdAt"]),
+                            }))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let attachments: Vec<Value> = node
+                .get("attachments")
+                .and_then(|a| a.get("nodes"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|a| {
+                            let url = str_field(a, &["url"])?;
+                            Some(json!({
+                                "name": str_field(a, &["title"]).unwrap_or_else(|| "attachment".into()),
+                                "url": url,
+                            }))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let relations: Vec<Value> = node
+                .get("relations")
+                .and_then(|r| r.get("nodes"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|r| {
+                            let target = r.get("relatedIssue").and_then(|i| i.get("identifier")).and_then(|v| v.as_str())?;
+                            Some(json!({
+                                "kind": str_field(r, &["type"]).unwrap_or_else(|| "relates".into()),
+                                "identifier": target,
+                            }))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             issues.push(json!({
                 "title": title,
                 "description": str_field(node, &["description"]).unwrap_or(""),
@@ -1035,6 +1141,10 @@ async fn remote_linear(config: &Value) -> Result<Value, String> {
                 "columnName": column.as_ref().map(|c| c.1.clone()),
                 "columnId": column.as_ref().map(|c| c.0),
                 "labels": issue_labels,
+                "externalId": str_field(node, &["identifier"]),
+                "comments": comments,
+                "attachments": attachments,
+                "relations": relations,
             }));
         }
         let info = connection
@@ -1111,7 +1221,7 @@ async fn remote_trello(config: &Value) -> Result<Value, String> {
         }
     }
     let cards = http_json(
-        &format!("{base}/boards/{board}/cards?{query}&fields=name,desc,closed,idList,idLabels,pos"),
+        &format!("{base}/boards/{board}/cards?{query}&fields=name,desc,closed,idList,idLabels,pos&actions=commentCard&attachments=true"),
         Method::Get,
         &[],
         None,
@@ -1144,6 +1254,38 @@ async fn remote_trello(config: &Value) -> Result<Value, String> {
                     .collect()
             })
             .unwrap_or_default();
+        let comments: Vec<Value> = card
+            .get("actions")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter(|a| a.get("type").and_then(|t| t.as_str()) == Some("commentCard"))
+                    .filter_map(|a| {
+                        let body = a.get("data").and_then(|d| d.get("text")).and_then(|t| t.as_str())?;
+                        Some(json!({
+                            "body": body,
+                            "authorName": a.get("memberCreator").and_then(|m| m.get("fullName")).and_then(|v| v.as_str()).unwrap_or(""),
+                            "createdAt": a.get("date").and_then(|v| v.as_str()),
+                        }))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let attachments: Vec<Value> = card
+            .get("attachments")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| {
+                        let url = str_field(a, &["url"])?;
+                        Some(json!({
+                            "name": str_field(a, &["name"]).unwrap_or_else(|| "attachment".into()),
+                            "url": url,
+                        }))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         issues.push(json!({
             "title": title,
             "description": str_field(card, &["desc"]).unwrap_or(""),
@@ -1152,6 +1294,9 @@ async fn remote_trello(config: &Value) -> Result<Value, String> {
             "columnId": list.map(|l| l.0),
             "labels": issue_labels,
             "archived": is_archived,
+            "externalId": str_field(card, &["id"]),
+            "comments": comments,
+            "attachments": attachments,
         }));
     }
     Ok(json!({ "columns": columns, "labels": labels, "issues": issues }))
@@ -1166,9 +1311,80 @@ async fn build_remote_payload(config: &Value, source: &str) -> Result<Value, Str
     }
 }
 
-async fn import_job(env: &Env, job: &ImportJobRow) -> Result<i64, String> {
-    let config: Value =
+async fn fetch_import_attachment(url: &str) -> Result<Vec<u8>, String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or("Attachment URL must be http or https")?;
+    let host = rest.split(['/', ':']).next().unwrap_or("");
+    if host.is_empty() || crate::handlers::platform::is_private_host(host) {
+        return Err("Attachment host is not allowed".into());
+    }
+    let mut headers = Headers::new();
+    let _ = headers.set("user-agent", "itsaplan-import/0.1");
+    let mut init = RequestInit::new();
+    init.with_method(Method::Get).with_headers(headers);
+    let request = Request::new_with_init(url, &init).map_err(|e| e.to_string())?;
+    let mut resp = Fetch::Request(request)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status_code();
+    if !(200..300).contains(&status) {
+        return Err(format!("Attachment HTTP {status}"));
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    if bytes.len() > 10 * 1024 * 1024 {
+        return Err("Attachment is larger than 10 MB".into());
+    }
+    Ok(bytes)
+}
+
+fn scalar_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().filter_map(scalar_text).collect();
+            if parts.is_empty() { None } else { Some(parts.join(", ")) }
+        }
+        _ => None,
+    }
+}
+
+async fn ensure_import_custom_field(
+    env: &Env,
+    project_id: i64,
+    name: &str,
+) -> Result<i64, String> {
+    #[derive(Deserialize)]
+    struct IdRow {
+        id: i64,
+    }
+    let existing: Option<IdRow> = first(
+        env,
+        "SELECT id FROM custom_field WHERE project_id = ? AND name = ? ORDER BY id LIMIT 1",
+        &[project_id.into(), name.into()],
+    )
+    .await
+    .map_err(|e| e.message)?;
+    if let Some(row) = existing {
+        return Ok(row.id);
+    }
+    insert(
+        env,
+        "INSERT INTO custom_field (project_id, name, field_type) VALUES (?, ?, 'text')",
+        &[project_id.into(), name.into()],
+    )
+    .await
+    .map_err(|e| e.message)
+}
+
+async fn import_job(env: &Env, job: &ImportJobRow) -> Result<(i64, i64, bool), String> {
+    let raw_config: Value =
         serde_json::from_str(&job.config).map_err(|e| format!("Invalid job config: {e}"))?;
+    let config = crate::secrets::decrypt_config(env, &raw_config);
     let base_payload = config
         .get("data")
         .or_else(|| config.get("payload"))
@@ -1250,8 +1466,31 @@ async fn import_job(env: &Env, job: &ImportJobRow) -> Result<i64, String> {
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let mut processed = 0i64;
-    for issue in &issues {
+    let total = issues.len() as i64;
+    #[derive(Deserialize)]
+    struct ProgressRow {
+        processed: i64,
+    }
+    let resume: i64 = first::<ProgressRow>(
+        env,
+        "SELECT processed FROM import_job WHERE id = ?",
+        &[job.id.into()],
+    )
+    .await
+    .map_err(|e| e.message)?
+    .map(|r| r.processed)
+    .unwrap_or(0);
+    let start = if resume < 0 || resume > total { 0 } else { resume };
+    let batch = var(env, "IMPORT_BATCH_SIZE")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(100);
+    let end = (start + batch).min(total);
+    let mut pending_relations: Vec<(i64, String, String)> = Vec::new();
+    let mut index = start;
+
+    for issue in &issues[start as usize..end as usize] {
+        index += 1;
         let Some(title) = str_field(issue, &["title"]) else {
             continue;
         };
@@ -1325,9 +1564,185 @@ async fn import_job(env: &Env, job: &ImportJobRow) -> Result<i64, String> {
                 }
             }
         }
-        processed += 1;
+        let external_id = str_field(
+            issue,
+            &["externalId", "external_id", "identifier", "key", "id"],
+        );
+        if let Some(ext) = external_id {
+            let _ = run(
+                env,
+                "INSERT OR REPLACE INTO import_issue_ref (import_job_id, external_id, issue_id) VALUES (?, ?, ?)",
+                &[job.id.into(), ext.into(), issue_id.into()],
+            )
+            .await;
+        }
+        if let Some(comments) = issue.get("comments").or(issue.get("comments_")).and_then(|v| v.as_array()) {
+            for comment in comments {
+                let Some(body) = str_field(comment, &["body", "text"]) else {
+                    continue;
+                };
+                let author = str_field(comment, &["authorName", "author", "author_name"])
+                    .unwrap_or_default();
+                let text = if author.trim().is_empty() {
+                    body.to_string()
+                } else {
+                    format!("**{author}**: {body}")
+                };
+                let created = str_field(comment, &["createdAt", "created_at"]);
+                let _ = run(
+                    env,
+                    "INSERT INTO issue_comment (issue_id, author_user_id, body, created_at) VALUES (?, NULL, ?, COALESCE(?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))",
+                    &[issue_id.into(), text.into(), created.into()],
+                )
+                .await;
+            }
+        }
+        if let Some(attachments) = issue
+            .get("attachments")
+            .or(issue.get("attachments_"))
+            .and_then(|v| v.as_array())
+        {
+            for item in attachments {
+                let Some(url) = str_field(item, &["url", "downloadUrl", "download_url"]) else {
+                    continue;
+                };
+                let Ok(bytes) = fetch_import_attachment(url).await else {
+                    continue;
+                };
+                let name = str_field(item, &["name", "title"])
+                    .unwrap_or_else(|| "attachment".into());
+                let name: String = name.chars().take(200).collect();
+                let content_type = str_field(item, &["contentType", "content_type", "mimeType"])
+                    .unwrap_or_else(|| "application/octet-stream".into());
+                let public_id = match crate::util::new_token(16) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let r2_key = format!("attachments/{}/{}", issue_id, public_id);
+                let Ok(bucket) = crate::util::bucket(env) else {
+                    continue;
+                };
+                if bucket
+                    .put(r2_key.clone(), bytes.clone())
+                    .execute()
+                    .await
+                    .is_err()
+                {
+                    continue;
+                }
+                let _ = run(
+                    env,
+                    "INSERT INTO attachment (public_id, issue_id, project_id, name, content_type, size, r2_key, uploaded_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                    &[
+                        public_id.into(),
+                        issue_id.into(),
+                        job.project_id.into(),
+                        name.into(),
+                        content_type.into(),
+                        (bytes.len() as i64).into(),
+                        r2_key.into(),
+                    ],
+                )
+                .await;
+            }
+        }
+        let fields_value = issue
+            .get("customFields")
+            .or_else(|| issue.get("custom_fields"))
+            .cloned();
+        let mut field_pairs: Vec<(String, String)> = Vec::new();
+        if let Some(value) = fields_value {
+            match value {
+                Value::Array(items) => {
+                    for item in items {
+                        if let Some(name) = str_field(&item, &["name", "field", "key"]) {
+                            if let Some(field_value) = item.get("value").and_then(scalar_text) {
+                                field_pairs.push((name.to_string(), field_value));
+                            }
+                        }
+                    }
+                }
+                Value::Object(map) => {
+                    for (name, value) in map {
+                        if let Some(field_value) = scalar_text(&value) {
+                            field_pairs.push((name.to_string(), field_value));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (name, value) in field_pairs {
+            if name.trim().is_empty() {
+                continue;
+            }
+            if let Ok(field_id) = ensure_import_custom_field(env, job.project_id, name.trim()).await {
+                let _ = run(
+                    env,
+                    "INSERT OR REPLACE INTO issue_custom_value (issue_id, field_id, value) VALUES (?, ?, ?)",
+                    &[issue_id.into(), field_id.into(), value.into()],
+                )
+                .await;
+            }
+        }
+        if let Some(relations) = issue.get("relations").and_then(|v| v.as_array()) {
+            for rel in relations {
+                let kind = str_field(rel, &["kind", "type"]).unwrap_or_else(|| "relates".into());
+                if let Some(identifier) = str_field(
+                    rel,
+                    &["identifier", "externalId", "external_id", "key", "target"],
+                ) {
+                    pending_relations.push((issue_id, kind.to_string(), identifier.to_string()));
+                }
+            }
+        }
+        let _ = run(
+            env,
+            "UPDATE import_job SET processed = ?, total = ? WHERE id = ?",
+            &[index.into(), total.into(), job.id.into()],
+        )
+        .await;
     }
-    Ok(processed)
+
+    let done = end >= total;
+    if done {
+        for (issue_id, raw_kind, identifier) in pending_relations {
+            #[derive(Deserialize)]
+            struct RefRow {
+                issue_id: i64,
+            }
+            let target: Option<RefRow> = first(
+                env,
+                "SELECT issue_id FROM import_issue_ref WHERE import_job_id = ? AND external_id = ?",
+                &[job.id.into(), identifier.clone().into()],
+            )
+            .await
+            .ok()
+            .flatten();
+            let Some(target) = target else { continue };
+            if target.issue_id == issue_id {
+                continue;
+            }
+            let lower = raw_kind.to_lowercase();
+            let (from, to, kind) = if lower.contains("blocked_by") || lower.contains("blockedby") {
+                (target.issue_id, issue_id, "blocks")
+            } else if lower.contains("duplicate") {
+                (issue_id, target.issue_id, "duplicates")
+            } else if lower.contains("block") {
+                (issue_id, target.issue_id, "blocks")
+            } else {
+                (issue_id, target.issue_id, "relates")
+            };
+            let _ = run(
+                env,
+                "INSERT OR IGNORE INTO issue_link (issue_id, target_issue_id, kind, created_by_user_id) VALUES (?, ?, ?, NULL)",
+                &[from.into(), to.into(), kind.into()],
+            )
+            .await;
+        }
+    }
+    let processed = if done { total } else { end };
+    Ok((processed, total, done))
 }
 
 // ---------- Agent execution (OpenAI-compatible chat completions with tools) ----------
