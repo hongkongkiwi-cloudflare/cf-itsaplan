@@ -311,9 +311,10 @@ Project extras and account:
 - `GET /notifications`, `GET /notifications/unread`,
   `POST /notifications/read-all`, `DELETE /notifications`,
   `POST /notifications/:id/read|snooze`, `DELETE /notifications/:id`
-- `POST /mcp` (MCP JSON-RPC: `initialize`, `tools/list`, `tools/call` with
-  `list_projects`, `list_issues`, `get_issue`, `create_issue`, `update_issue`,
-  `add_comment`, `list_documents`, `mention_candidates`)
+- `POST /mcp` (MCP JSON-RPC: `initialize`, `tools/list`, `tools/call` with 39
+  tools covering projects, columns, labels, members, cycles, boards, issues,
+  comments, activity, links, custom fields, checklists, work logs, documents,
+  notifications and mention candidates)
 - `POST /agent-chats/claim`, `POST /agent-chats/invoke` (queue a chat message
   in a project assigned to the agent), `POST /agent-chats/:id/heartbeat|events|result`
   (agent API key auth through `x-agent-key` or `Authorization: Bearer`)
@@ -370,8 +371,6 @@ repository are still not ported or are simplified:
 - Import jobs map Plane, Linear and Trello states to columns with a fixed
   state-type mapping
 - Chart rendering in the web UI (analytics endpoints return the data)
-- Full MCP tool catalog (the server exposes the core project, issue, comment,
-  document and mention tools)
 
 The schema is SQLite/D1 rather than PostgreSQL/Drizzle. IDs use SQLite
 `INTEGER PRIMARY KEY AUTOINCREMENT`; D1 is a single-writer database, and

@@ -7,7 +7,7 @@ use worker::Env;
 use crate::access::{accessible_projects, resolve_project_key};
 use crate::auth::AuthUser;
 use crate::error::ApiError;
-use crate::handlers::{issues, UserLookupRow};
+use crate::handlers::{docs, extras, fields, issues, projects, UserLookupRow};
 use crate::util::{
     all, changes, first, insert, parse_json, require_optional_text, require_text, run, ApiResponse,
 };
@@ -384,6 +384,12 @@ pub async fn list_chat_events(
 
 // ---------- MCP (JSON-RPC over HTTP) ----------
 
+fn dummy_req_query(body: Value, query: HashMap<String, String>) -> HttpReq {
+    let mut req = dummy_req(body);
+    req.query = query;
+    req
+}
+
 fn dummy_req(body: Value) -> HttpReq {
     HttpReq {
         method: "POST".into(),
@@ -395,6 +401,20 @@ fn dummy_req(body: Value) -> HttpReq {
         origin: String::new(),
         secure: true,
     }
+}
+
+fn project_arg(args: &Value) -> Result<&str, ApiError> {
+    args.get("projectKey")
+        .or_else(|| args.get("project"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ApiError::bad_request("projectKey is required"))
+}
+
+fn issue_arg(args: &Value) -> Result<i64, ApiError> {
+    args.get("issueId")
+        .or_else(|| args.get("id"))
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| ApiError::bad_request("issueId is required"))
 }
 
 pub async fn mcp_tool(env: &Env, user: &AuthUser, name: &str, args: &Value) -> Result<Value, ApiError> {
@@ -421,7 +441,34 @@ pub async fn mcp_tool(env: &Env, user: &AuthUser, name: &str, args: &Value) -> R
                 .ok_or_else(|| ApiError::bad_request("projectKey is required"))?;
             let access = resolve_project_key(env, user, key).await?;
             let resp = issues::list_issues(env, &access, &dummy_req(json!({}))).await?;
-            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!([])))
+            let mut items: Vec<Value> = match serde_json::from_slice(&resp.body) {
+                Ok(value) => value,
+                Err(_) => Vec::new(),
+            };
+            if let Some(query) = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .filter(|q| !q.trim().is_empty())
+            {
+                let needle = query.to_lowercase();
+                items.retain(|item| {
+                    let title = item
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    let description = item
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_lowercase();
+                    title.contains(&needle) || description.contains(&needle)
+                });
+            }
+            if let Some(limit) = args.get("limit").and_then(|v| v.as_i64()) {
+                items.truncate(limit.clamp(1, 200) as usize);
+            }
+            Ok(json!(items))
         }
         "get_issue" => {
             let id = args
@@ -513,6 +560,322 @@ pub async fn mcp_tool(env: &Env, user: &AuthUser, name: &str, args: &Value) -> R
                 .into_iter()
                 .map(|u| json!({ "id": u.id, "name": u.name, "username": u.username }))
                 .collect::<Vec<_>>()))
+        }
+        "list_projects_all_issues" => {
+            let mut query: HashMap<String, String> = HashMap::new();
+            if let Some(limit) = args.get("limit").and_then(|v| v.as_i64()) {
+                query.insert("limit".into(), limit.clamp(1, 500).to_string());
+            }
+            if let Some(assignee) = args.get("assigneeUserId").and_then(|v| v.as_str()) {
+                query.insert("assigneeUserId".into(), assignee.to_string());
+            }
+            if let Some(priority) = args.get("priority").and_then(|v| v.as_str()) {
+                query.insert("priority".into(), priority.to_string());
+            }
+            let resp =
+                issues::list_issues_all(env, user, &dummy_req_query(json!({}), query)).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!([])))
+        }
+        "search_issues" => {
+            let query = args
+                .get("query")
+                .or_else(|| args.get("q"))
+                .and_then(|v| v.as_str())
+                .filter(|q| !q.trim().is_empty())
+                .ok_or_else(|| ApiError::bad_request("query is required"))?;
+            let mut map: HashMap<String, String> = HashMap::new();
+            map.insert("q".into(), query.to_string());
+            let resp =
+                issues::search_issues_all(env, user, &dummy_req_query(json!({}), map)).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!([])))
+        }
+        "get_project" => {
+            let key = project_arg(args)?;
+            let access = resolve_project_key(env, user, key).await?;
+            let resp = projects::get_project(&access, env).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!({})))
+        }
+        "create_project" => {
+            let team_id = args
+                .get("teamId")
+                .or_else(|| args.get("team_id"))
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| ApiError::bad_request("teamId is required"))?;
+            let mut payload = args.clone();
+            if let Some(map) = payload.as_object_mut() {
+                map.remove("teamId");
+                map.remove("team_id");
+            }
+            let resp = projects::create_project(env, user, team_id, &dummy_req(payload)).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!({})))
+        }
+        "list_columns" => {
+            let key = project_arg(args)?;
+            let access = resolve_project_key(env, user, key).await?;
+            let resp = projects::get_project(&access, env).await?;
+            let value: Value = serde_json::from_slice(&resp.body).unwrap_or_else(|_| json!({}));
+            Ok(value.get("columns").cloned().unwrap_or(json!([])))
+        }
+        "list_labels" => {
+            let key = project_arg(args)?;
+            let access = resolve_project_key(env, user, key).await?;
+            let resp = projects::list_labels(env, &access).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!([])))
+        }
+        "list_members" => {
+            let key = project_arg(args)?;
+            let access = resolve_project_key(env, user, key).await?;
+            let resp = projects::list_project_members(env, &access).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!([])))
+        }
+        "list_cycles" => {
+            let key = project_arg(args)?;
+            let access = resolve_project_key(env, user, key).await?;
+            let resp = projects::list_cycles(env, &access).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!([])))
+        }
+        "list_board" => {
+            let key = project_arg(args)?;
+            let access = resolve_project_key(env, user, key).await?;
+            let resp = issues::board_issues(env, &access).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!({})))
+        }
+        "list_archived_issues" => {
+            let key = project_arg(args)?;
+            let access = resolve_project_key(env, user, key).await?;
+            let resp = issues::archived_issues(env, &access).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!([])))
+        }
+        "get_issue_by_sequence" => {
+            let key = project_arg(args)?;
+            let seq = args
+                .get("sequenceNumber")
+                .or_else(|| args.get("sequence"))
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| ApiError::bad_request("sequenceNumber is required"))?;
+            let access = resolve_project_key(env, user, key).await?;
+            let resp = issues::get_issue_by_sequence(env, &access, seq).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!({})))
+        }
+        "archive_issue" => {
+            let id = issue_arg(args)?;
+            let resp = issues::set_issue_archived(env, user, id, true).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!({})))
+        }
+        "restore_issue" => {
+            let id = issue_arg(args)?;
+            let resp = issues::set_issue_archived(env, user, id, false).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!({})))
+        }
+        "move_issue" => {
+            let id = issue_arg(args)?;
+            let column_id = args
+                .get("columnId")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| ApiError::bad_request("columnId is required"))?;
+            let resp = fields::move_issue(
+                env,
+                user,
+                id,
+                &dummy_req(json!({ "columnId": column_id })),
+            )
+            .await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!({})))
+        }
+        "list_comments" => {
+            let id = issue_arg(args)?;
+            let resp = issues::list_comments(env, user, id).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!([])))
+        }
+        "list_activity" => {
+            let id = issue_arg(args)?;
+            let resp = issues::list_activity(env, user, id).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!([])))
+        }
+        "add_link" => {
+            let id = issue_arg(args)?;
+            let target = args
+                .get("targetIssueId")
+                .or_else(|| args.get("targetId"))
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| ApiError::bad_request("targetIssueId is required"))?;
+            let kind = args
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("relates");
+            let resp = issues::add_link(
+                env,
+                user,
+                id,
+                &dummy_req(json!({ "targetIssueId": target, "kind": kind })),
+            )
+            .await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!({})))
+        }
+        "remove_link" => {
+            let id = issue_arg(args)?;
+            let link_id = args
+                .get("linkId")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| ApiError::bad_request("linkId is required"))?;
+            let resp = issues::remove_link(env, user, id, link_id).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!({})))
+        }
+        "list_custom_fields" => {
+            let key = project_arg(args)?;
+            let access = resolve_project_key(env, user, key).await?;
+            let resp =
+                fields::list_custom_fields(env, &access, &dummy_req(json!({}))).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!([])))
+        }
+        "set_custom_field" => {
+            let id = issue_arg(args)?;
+            let field_id = args
+                .get("fieldId")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| ApiError::bad_request("fieldId is required"))?;
+            let value = args.get("value").cloned().unwrap_or(Value::Null);
+            let resp = fields::set_issue_custom_value(
+                env,
+                user,
+                id,
+                field_id,
+                &dummy_req(json!({ "value": value })),
+            )
+            .await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!({})))
+        }
+        "list_checklists" => {
+            let id = issue_arg(args)?;
+            let resp = fields::list_checklists(env, user, id).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!([])))
+        }
+        "create_checklist" => {
+            let id = issue_arg(args)?;
+            let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            let resp = fields::create_checklist(
+                env,
+                user,
+                id,
+                &dummy_req(json!({ "title": title })),
+            )
+            .await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!({})))
+        }
+        "add_checklist_item" => {
+            let checklist_id = args
+                .get("checklistId")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| ApiError::bad_request("checklistId is required"))?;
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ApiError::bad_request("text is required"))?;
+            let resp = fields::add_checklist_item(
+                env,
+                user,
+                checklist_id,
+                &dummy_req(json!({ "text": text })),
+            )
+            .await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!({})))
+        }
+        "list_worklogs" => {
+            let id = issue_arg(args)?;
+            let resp = fields::list_worklogs(env, user, id).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!([])))
+        }
+        "add_worklog" => {
+            let id = issue_arg(args)?;
+            let minutes = args
+                .get("minutes")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| ApiError::bad_request("minutes is required"))?;
+            let mut payload = json!({ "minutes": minutes });
+            if let Some(note) = args.get("note").and_then(|v| v.as_str()) {
+                payload["note"] = json!(note);
+            }
+            if let Some(started) = args.get("startedAt").and_then(|v| v.as_str()) {
+                payload["startedAt"] = json!(started);
+            }
+            let resp = fields::create_worklog(env, user, id, &dummy_req(payload)).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!({})))
+        }
+        "get_document" => {
+            let id = args
+                .get("documentId")
+                .or_else(|| args.get("id"))
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| ApiError::bad_request("documentId is required"))?;
+            let resp = docs::get_document(env, user, id).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!({})))
+        }
+        "create_document" => {
+            let key = project_arg(args)?;
+            let access = resolve_project_key(env, user, key).await?;
+            let mut payload = args.clone();
+            if let Some(map) = payload.as_object_mut() {
+                map.remove("projectKey");
+                map.remove("project");
+            }
+            let resp =
+                docs::create_project_document(env, user, &access, &dummy_req(payload)).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!({})))
+        }
+        "update_document" => {
+            let id = args
+                .get("documentId")
+                .or_else(|| args.get("id"))
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| ApiError::bad_request("documentId is required"))?;
+            let mut payload = args.clone();
+            if let Some(map) = payload.as_object_mut() {
+                map.remove("documentId");
+                map.remove("id");
+            }
+            let resp = docs::update_document(env, user, id, &dummy_req(payload)).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!({})))
+        }
+        "list_document_revisions" => {
+            let id = args
+                .get("documentId")
+                .or_else(|| args.get("id"))
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| ApiError::bad_request("documentId is required"))?;
+            let resp = docs::list_document_revisions(env, user, id).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!([])))
+        }
+        "list_document_comments" => {
+            let id = args
+                .get("documentId")
+                .or_else(|| args.get("id"))
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| ApiError::bad_request("documentId is required"))?;
+            let resp = docs::list_document_comments(env, user, id).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!([])))
+        }
+        "add_document_comment" => {
+            let id = args
+                .get("documentId")
+                .or_else(|| args.get("id"))
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| ApiError::bad_request("documentId is required"))?;
+            let body = args
+                .get("body")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ApiError::bad_request("body is required"))?;
+            let resp = docs::create_document_comment(
+                env,
+                user,
+                id,
+                &dummy_req(json!({ "body": body })),
+            )
+            .await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!({})))
+        }
+        "list_notifications" => {
+            let resp = extras::list_notifications(env, user, &dummy_req(json!({})), false).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!([])))
         }
         _ => Err(ApiError::bad_request(format!("Unknown tool: {name}"))),
     }
@@ -608,8 +971,256 @@ pub fn mcp_tools() -> Value {
                 "properties": { "projectKey": { "type": "string" } },
                 "required": ["projectKey"]
             }
+        },
+        project_tool("get_project", "Get a project with its columns, labels and types.", &[]),
+        {
+            "name": "create_project",
+            "description": "Create a project in a team.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "teamId": { "type": "integer" },
+                    "key": { "type": "string" },
+                    "name": { "type": "string" },
+                    "description": { "type": "string" }
+                },
+                "required": ["teamId", "key", "name"]
+            }
+        },
+        project_tool("list_columns", "List the columns of a project.", &[]),
+        project_tool("list_labels", "List the labels of a project.", &[]),
+        project_tool("list_members", "List the members of a project.", &[]),
+        project_tool("list_cycles", "List the cycles of a project.", &[]),
+        project_tool("list_board", "Get the board columns and issues of a project.", &[]),
+        project_tool("list_archived_issues", "List archived issues of a project.", &[]),
+        {
+            "name": "get_issue_by_sequence",
+            "description": "Get one issue by project key and sequence number.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "projectKey": { "type": "string" },
+                    "sequenceNumber": { "type": "integer" }
+                },
+                "required": ["projectKey", "sequenceNumber"]
+            }
+        },
+        {
+            "name": "search_issues",
+            "description": "Search issues the caller can access.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "list_projects_all_issues",
+            "description": "List issues across all accessible projects.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer" },
+                    "assigneeUserId": { "type": "string" },
+                    "priority": { "type": "string" }
+                }
+            }
+        },
+        issue_tool("archive_issue", "Archive an issue."),
+        issue_tool("restore_issue", "Restore an archived issue."),
+        {
+            "name": "move_issue",
+            "description": "Move an issue to another column.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issueId": { "type": "integer" },
+                    "columnId": { "type": "integer" }
+                },
+                "required": ["issueId", "columnId"]
+            }
+        },
+        issue_tool("list_comments", "List the comments of an issue."),
+        issue_tool("list_activity", "List the activity of an issue."),
+        {
+            "name": "add_link",
+            "description": "Link two issues in the same project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issueId": { "type": "integer" },
+                    "targetIssueId": { "type": "integer" },
+                    "kind": { "type": "string", "enum": ["blocks", "relates", "duplicates"] }
+                },
+                "required": ["issueId", "targetIssueId"]
+            }
+        },
+        {
+            "name": "remove_link",
+            "description": "Remove a link from an issue.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issueId": { "type": "integer" },
+                    "linkId": { "type": "integer" }
+                },
+                "required": ["issueId", "linkId"]
+            }
+        },
+        project_tool("list_custom_fields", "List the custom fields of a project.", &[]),
+        {
+            "name": "set_custom_field",
+            "description": "Set a custom field value on an issue.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issueId": { "type": "integer" },
+                    "fieldId": { "type": "integer" },
+                    "value": {}
+                },
+                "required": ["issueId", "fieldId", "value"]
+            }
+        },
+        issue_tool("list_checklists", "List the checklists of an issue."),
+        {
+            "name": "create_checklist",
+            "description": "Create a checklist on an issue.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issueId": { "type": "integer" },
+                    "title": { "type": "string" }
+                },
+                "required": ["issueId", "title"]
+            }
+        },
+        {
+            "name": "add_checklist_item",
+            "description": "Add an item to a checklist.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "checklistId": { "type": "integer" },
+                    "text": { "type": "string" }
+                },
+                "required": ["checklistId", "text"]
+            }
+        },
+        issue_tool("list_worklogs", "List the work logs of an issue."),
+        {
+            "name": "add_worklog",
+            "description": "Add a work log entry to an issue.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issueId": { "type": "integer" },
+                    "minutes": { "type": "integer" },
+                    "note": { "type": "string" },
+                    "startedAt": { "type": "string" }
+                },
+                "required": ["issueId", "minutes"]
+            }
+        },
+        {
+            "name": "get_document",
+            "description": "Get one document by id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "documentId": { "type": "integer" } },
+                "required": ["documentId"]
+            }
+        },
+        {
+            "name": "create_document",
+            "description": "Create a document in a project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "projectKey": { "type": "string" },
+                    "title": { "type": "string" },
+                    "content": { "type": "string" }
+                },
+                "required": ["projectKey", "title"]
+            }
+        },
+        {
+            "name": "update_document",
+            "description": "Update a document title or content.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "documentId": { "type": "integer" },
+                    "title": { "type": "string" },
+                    "content": { "type": "string" }
+                },
+                "required": ["documentId"]
+            }
+        },
+        {
+            "name": "list_document_revisions",
+            "description": "List the revisions of a document.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "documentId": { "type": "integer" } },
+                "required": ["documentId"]
+            }
+        },
+        {
+            "name": "list_document_comments",
+            "description": "List the comments of a document.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "documentId": { "type": "integer" } },
+                "required": ["documentId"]
+            }
+        },
+        {
+            "name": "add_document_comment",
+            "description": "Add a comment to a document.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "documentId": { "type": "integer" },
+                    "body": { "type": "string" }
+                },
+                "required": ["documentId", "body"]
+            }
+        },
+        {
+            "name": "list_notifications",
+            "description": "List the caller's notifications.",
+            "inputSchema": { "type": "object", "properties": {} }
         }
     ])
+}
+
+fn project_tool(name: &str, description: &str, extra: &[(&str, &str)]) -> Value {
+    let mut properties = serde_json::Map::new();
+    properties.insert("projectKey".into(), json!({ "type": "string" }));
+    for (key, kind) in extra {
+        properties.insert((*key).into(), json!({ "type": kind }));
+    }
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": ["projectKey"]
+        }
+    })
+}
+
+fn issue_tool(name: &str, description: &str) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": { "issueId": { "type": "integer" } },
+            "required": ["issueId"]
+        }
+    })
 }
 
 pub async fn handle_mcp(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
