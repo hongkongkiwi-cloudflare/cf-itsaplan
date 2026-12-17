@@ -177,6 +177,7 @@ async fn dispatch(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
         }
         // Agent runner protocol (agent API key auth)
         ("POST", ["agent-chats", "claim"]) => return runtime::agent_claim(env, req).await,
+        ("POST", ["agent-chats", "invoke"]) => return runtime::agent_invoke(env, req).await,
         ("POST", ["agent-chats", id, "heartbeat"]) => {
             let message_id = parse_id(id, "chat message")?;
             return runtime::agent_heartbeat(env, req, message_id).await;

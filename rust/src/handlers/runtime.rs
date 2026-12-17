@@ -274,6 +274,68 @@ pub async fn agent_result(
     })))
 }
 
+// External invocation: an agent API key queues a chat message in a project.
+pub async fn agent_invoke(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
+    let agent = require_agent(env, req).await?;
+    let body = body_json(req)?;
+    let content = require_optional_text(
+        "content",
+        &body.get("content").and_then(|v| v.as_str()).map(String::from),
+        50_000,
+    )?
+    .ok_or_else(|| ApiError::bad_request("content is required"))?;
+    #[derive(Deserialize)]
+    struct Row {
+        id: i64,
+    }
+    let project_id = match body
+        .get("projectId")
+        .and_then(|v| v.as_i64())
+        .or_else(|| body.get("projectId").and_then(|v| v.as_str()).and_then(|s| s.parse().ok()))
+    {
+        Some(id) => id,
+        None => {
+            let key = body
+                .get("projectKey")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ApiError::bad_request("projectId or projectKey is required"))?;
+            let row: Option<Row> = first(
+                env,
+                "SELECT p.id FROM project p JOIN team t ON t.id = p.team_id WHERE p.key = ? AND t.id = ? ORDER BY p.id LIMIT 1",
+                &[key.into(), agent.team_id.into()],
+            )
+            .await?;
+            row.map(|r| r.id)
+                .ok_or_else(|| ApiError::not_found("Project"))?
+        }
+    };
+    #[derive(Deserialize)]
+    struct Check {
+        n: i64,
+    }
+    let check: Option<Check> = first(
+        env,
+        "SELECT COUNT(*) AS n FROM agent_project WHERE agent_id = ? AND project_id = ?",
+        &[agent.id.into(), project_id.into()],
+    )
+    .await?;
+    if check.map(|c| c.n == 0).unwrap_or(true) {
+        return Err(ApiError::forbidden("The agent is not assigned to this project"));
+    }
+    let message_id = insert(
+        env,
+        "INSERT INTO agent_chat_message (agent_id, project_id, user_id, role, content, status) VALUES (?, ?, NULL, 'user', ?, 'queued')",
+        &[agent.id.into(), project_id.into(), content.into()],
+    )
+    .await?;
+    Ok(ApiResponse::created(json!({
+        "id": message_id,
+        "agentId": agent.id,
+        "projectId": project_id,
+        "status": "queued",
+    })))
+}
+
 pub async fn list_chat_events(
     env: &Env,
     user: &AuthUser,
@@ -335,7 +397,7 @@ fn dummy_req(body: Value) -> HttpReq {
     }
 }
 
-async fn mcp_tool(env: &Env, user: &AuthUser, name: &str, args: &Value) -> Result<Value, ApiError> {
+pub async fn mcp_tool(env: &Env, user: &AuthUser, name: &str, args: &Value) -> Result<Value, ApiError> {
     match name {
         "list_projects" => {
             let projects = accessible_projects(env, user).await?;
@@ -456,7 +518,7 @@ async fn mcp_tool(env: &Env, user: &AuthUser, name: &str, args: &Value) -> Resul
     }
 }
 
-fn mcp_tools() -> Value {
+pub fn mcp_tools() -> Value {
     json!([
         {
             "name": "list_projects",

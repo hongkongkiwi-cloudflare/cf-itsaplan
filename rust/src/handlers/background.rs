@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use worker::wasm_bindgen::JsValue;
 use worker::{Env, Fetch, Headers, Method, Request, RequestInit};
 
+use crate::auth::AuthUser;
 use crate::util::{all, first, insert, run, var};
 
 // ---------- Time helpers (UTC, epoch minute based) ----------
@@ -1293,9 +1294,36 @@ async fn import_job(env: &Env, job: &ImportJobRow) -> Result<i64, String> {
     Ok(processed)
 }
 
-// ---------- Agent execution (OpenAI-compatible chat completions) ----------
+// ---------- Agent execution (OpenAI-compatible chat completions with tools) ----------
 
-async fn llm_complete(env: &Env, model: &str, messages: &Value) -> Result<String, String> {
+async fn chat_event(env: &Env, message_id: i64, kind: &str, data: Value) {
+    let _ = insert(
+        env,
+        "INSERT INTO agent_chat_event (message_id, kind, data) VALUES (?, ?, ?)",
+        &[message_id.into(), kind.into(), data.to_string().into()],
+    )
+    .await;
+}
+
+fn llm_tools() -> Value {
+    let raw = crate::handlers::runtime::mcp_tools();
+    let mut out: Vec<Value> = Vec::new();
+    if let Some(items) = raw.as_array() {
+        for item in items {
+            out.push(json!({
+                "type": "function",
+                "function": {
+                    "name": item.get("name").cloned().unwrap_or(Value::Null),
+                    "description": item.get("description").cloned().unwrap_or(Value::Null),
+                    "parameters": item.get("inputSchema").cloned().unwrap_or(json!({ "type": "object", "properties": {} })),
+                }
+            }));
+        }
+    }
+    json!(out)
+}
+
+async fn llm_chat(env: &Env, model: &str, messages: &Value, tools: &Value) -> Result<Value, String> {
     let api_key = var(env, "AI_API_KEY").unwrap_or_default();
     if api_key.trim().is_empty() {
         return Err("AI_API_KEY is not configured".into());
@@ -1305,11 +1333,14 @@ async fn llm_complete(env: &Env, model: &str, messages: &Value) -> Result<String
         .trim_end_matches('/')
         .to_string();
     let url = format!("{base}/chat/completions");
-    let body = json!({
+    let mut payload = json!({
         "model": model,
         "messages": messages,
-    })
-    .to_string();
+    });
+    if tools.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+        payload["tools"] = tools.clone();
+    }
+    let body = payload.to_string();
     let mut headers = Headers::new();
     let _ = headers.set("content-type", "application/json");
     let _ = headers.set("authorization", &format!("Bearer {}", api_key.trim()));
@@ -1335,10 +1366,71 @@ async fn llm_complete(env: &Env, model: &str, messages: &Value) -> Result<String
         .get("choices")
         .and_then(|c| c.get(0))
         .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(|c| c.as_str())
-        .map(String::from)
-        .ok_or_else(|| "Model response had no content".to_string())
+        .cloned()
+        .ok_or_else(|| "Model response had no message".to_string())
+}
+
+async fn chat_actor(env: &Env, user_id: Option<&str>, project_id: Option<i64>) -> Option<AuthUser> {
+    #[derive(Deserialize)]
+    struct Row {
+        id: String,
+        name: String,
+        email: String,
+        username: Option<String>,
+        role: String,
+        email_verified: i64,
+    }
+    let mut row: Option<Row> = None;
+    if let Some(uid) = user_id {
+        row = first(
+            env,
+            "SELECT id, name, email, username, role, email_verified FROM \"user\" WHERE id = ?",
+            &[uid.into()],
+        )
+        .await
+        .ok()
+        .flatten();
+    }
+    if row.is_none() {
+        if let Some(pid) = project_id {
+            row = first(
+                env,
+                "SELECT u.id, u.name, u.email, u.username, u.role, u.email_verified FROM project_member pm JOIN \"user\" u ON u.id = pm.user_id WHERE pm.project_id = ? AND pm.role = 'owner' ORDER BY u.id LIMIT 1",
+                &[pid.into()],
+            )
+            .await
+            .ok()
+            .flatten();
+            if row.is_none() {
+                row = first(
+                    env,
+                    "SELECT u.id, u.name, u.email, u.username, u.role, u.email_verified FROM project p JOIN team t ON t.id = p.team_id JOIN workspace_manager wm ON wm.workspace_id = t.workspace_id JOIN \"user\" u ON u.id = wm.user_id WHERE p.id = ? AND wm.role = 'owner' ORDER BY u.id LIMIT 1",
+                    &[pid.into()],
+                )
+                .await
+                .ok()
+                .flatten();
+            }
+        }
+    }
+    if row.is_none() {
+        row = first(
+            env,
+            "SELECT id, name, email, username, role, email_verified FROM \"user\" WHERE role = 'god' ORDER BY id LIMIT 1",
+            &[],
+        )
+        .await
+        .ok()
+        .flatten();
+    }
+    row.map(|r| AuthUser {
+        id: r.id,
+        name: r.name,
+        email: r.email,
+        username: r.username,
+        role: r.role,
+        email_verified: r.email_verified != 0,
+    })
 }
 
 #[derive(Deserialize)]
@@ -1346,6 +1438,7 @@ struct ChatJobRow {
     id: i64,
     agent_id: i64,
     project_id: Option<i64>,
+    user_id: Option<String>,
     content: String,
     name: String,
     instructions: String,
@@ -1358,6 +1451,12 @@ struct HistoryRow {
     content: String,
 }
 
+#[derive(Deserialize)]
+struct ProjectRow {
+    key: String,
+    name: String,
+}
+
 async fn process_agent_chats(env: &Env) -> Result<(), crate::error::ApiError> {
     if var(env, "AI_API_KEY")
         .map(|k| k.trim().is_empty())
@@ -1367,10 +1466,11 @@ async fn process_agent_chats(env: &Env) -> Result<(), crate::error::ApiError> {
     }
     let jobs: Vec<ChatJobRow> = all(
         env,
-        "SELECT m.id, m.agent_id, m.project_id, m.content, a.name, a.instructions, a.model FROM agent_chat_message m JOIN agent a ON a.id = m.agent_id JOIN project p ON p.id = m.project_id WHERE m.status = 'queued' AND m.role IN ('user', 'system') AND a.enabled = 1 AND p.archived_at IS NULL ORDER BY m.id LIMIT 5",
+        "SELECT m.id, m.agent_id, m.project_id, m.user_id, m.content, a.name, a.instructions, a.model FROM agent_chat_message m JOIN agent a ON a.id = m.agent_id JOIN project p ON p.id = m.project_id WHERE m.status = 'queued' AND m.role IN ('user', 'system') AND a.enabled = 1 AND p.archived_at IS NULL ORDER BY m.id LIMIT 5",
         &[],
     )
     .await?;
+    let tools = llm_tools();
     for job in jobs {
         run(
             env,
@@ -1378,6 +1478,7 @@ async fn process_agent_chats(env: &Env) -> Result<(), crate::error::ApiError> {
             &[job.id.into()],
         )
         .await?;
+        chat_event(env, job.id, "status", json!({ "status": "running" })).await;
         let history: Vec<HistoryRow> = all(
             env,
             "SELECT role, content FROM agent_chat_message WHERE agent_id = ? AND COALESCE(project_id, -1) = ? AND id < ? AND status IN ('done', 'failed') AND role IN ('user', 'assistant') ORDER BY id DESC LIMIT 20",
@@ -1388,12 +1489,25 @@ async fn process_agent_chats(env: &Env) -> Result<(), crate::error::ApiError> {
             ],
         )
         .await?;
-        let mut messages: Vec<Value> = Vec::new();
+        let project: Option<ProjectRow> = match job.project_id {
+            Some(pid) => {
+                first(
+                    env,
+                    "SELECT key, name FROM project WHERE id = ?",
+                    &[pid.into()],
+                )
+                .await?
+            }
+            None => None,
+        };
+        let project_hint = project
+            .map(|p| format!("\n\nCurrent project: {} (key {}).", p.name, p.key))
+            .unwrap_or_default();
         let system = format!(
-            "You are {}, an AI agent in the It's a Plan project tracker. Answer concisely and accurately in Markdown.\n\n{}",
-            job.name,
-            job.instructions
+            "You are {}, an AI agent in the It's a Plan project tracker. Use the provided tools to read and change project data when needed. Answer concisely and accurately in Markdown.\n\n{}{}",
+            job.name, job.instructions, project_hint
         );
+        let mut messages: Vec<Value> = Vec::new();
         messages.push(json!({ "role": "system", "content": system }));
         for item in history.into_iter().rev() {
             messages.push(json!({ "role": item.role, "content": item.content }));
@@ -1404,8 +1518,89 @@ async fn process_agent_chats(env: &Env) -> Result<(), crate::error::ApiError> {
         } else {
             job.model.clone()
         };
-        match llm_complete(env, &model, &json!(messages)).await {
-            Ok(reply) => {
+        let actor = chat_actor(env, job.user_id.as_deref(), job.project_id).await;
+        let mut final_content: Option<String> = None;
+        let mut failure: Option<String> = None;
+        for _ in 0..6 {
+            let message = match llm_chat(env, &model, &json!(messages), &tools).await {
+                Ok(m) => m,
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            };
+            let content = message
+                .get("content")
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !content.is_empty() {
+                chat_event(env, job.id, "assistant", json!({ "content": content })).await;
+            }
+            let tool_calls = message
+                .get("tool_calls")
+                .and_then(|t| t.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if tool_calls.is_empty() {
+                final_content = Some(content);
+                break;
+            }
+            messages.push(message.clone());
+            for call in tool_calls {
+                let call_id = call
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let name = call
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let raw_args = call
+                    .get("function")
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("{}");
+                let args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+                chat_event(
+                    env,
+                    job.id,
+                    "tool_call",
+                    json!({ "id": call_id, "name": name, "arguments": args }),
+                )
+                .await;
+                let result = match &actor {
+                    Some(user) => match crate::handlers::runtime::mcp_tool(env, user, &name, &args)
+                        .await
+                    {
+                        Ok(value) => json!({ "ok": true, "result": value }),
+                        Err(err) => json!({ "ok": false, "error": err.message }),
+                    },
+                    None => json!({ "ok": false, "error": "No actor user is available for tool calls" }),
+                };
+                chat_event(
+                    env,
+                    job.id,
+                    "tool_result",
+                    json!({ "toolCallId": call_id, "name": name, "result": result }),
+                )
+                .await;
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": result.to_string(),
+                }));
+            }
+        }
+        if failure.is_none() && final_content.is_none() {
+            failure = Some("The agent stopped after too many tool steps".into());
+        }
+        match (failure, final_content) {
+            (None, Some(reply)) => {
                 let assistant_id = insert(
                     env,
                     "INSERT INTO agent_chat_message (agent_id, project_id, role, content, status, reply_to_id) VALUES (?, ?, 'assistant', ?, 'done', ?)",
@@ -1423,31 +1618,23 @@ async fn process_agent_chats(env: &Env) -> Result<(), crate::error::ApiError> {
                     &[job.id.into()],
                 )
                 .await?;
-                let _ = insert(
+                chat_event(
                     env,
-                    "INSERT INTO agent_chat_event (message_id, kind, data) VALUES (?, 'result', ?)",
-                    &[
-                        job.id.into(),
-                        json!({ "messageId": assistant_id, "content": reply })
-                            .to_string()
-                            .into(),
-                    ],
+                    job.id,
+                    "result",
+                    json!({ "messageId": assistant_id, "content": reply }),
                 )
                 .await;
             }
-            Err(error) => {
+            (error, _) => {
+                let error = error.unwrap_or_else(|| "Empty model response".into());
                 run(
                     env,
                     "UPDATE agent_chat_message SET status = 'failed' WHERE id = ?",
                     &[job.id.into()],
                 )
                 .await?;
-                let _ = insert(
-                    env,
-                    "INSERT INTO agent_chat_event (message_id, kind, data) VALUES (?, 'error', ?)",
-                    &[job.id.into(), json!({ "error": error }).to_string().into()],
-                )
-                .await;
+                chat_event(env, job.id, "error", json!({ "error": error })).await;
             }
         }
     }

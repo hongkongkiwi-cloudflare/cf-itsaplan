@@ -135,8 +135,10 @@ instance owner with `POST /jobs/run`. Each run executes:
   custom fields are not imported yet
 - queued agent chat messages: when `AI_API_KEY` is set, the worker calls an
   OpenAI-compatible `/chat/completions` endpoint (`AI_API_BASE`, default
-  `https://api.openai.com/v1`; model from the agent or `AI_MODEL`) and stores
-  the assistant reply and result event
+  `https://api.openai.com/v1`; model from the agent or `AI_MODEL`) with the
+  MCP tool definitions as function tools. It runs up to six tool steps, records
+  `assistant`, `tool_call`, `tool_result`, `result` and `error` trace events in
+  `agent_chat_event`, and stores the assistant reply
 
 ## API
 
@@ -279,7 +281,8 @@ Project extras and account:
 - `POST /mcp` (MCP JSON-RPC: `initialize`, `tools/list`, `tools/call` with
   `list_projects`, `list_issues`, `get_issue`, `create_issue`, `update_issue`,
   `add_comment`, `list_documents`, `mention_candidates`)
-- `POST /agent-chats/claim`, `POST /agent-chats/:id/heartbeat|events|result`
+- `POST /agent-chats/claim`, `POST /agent-chats/invoke` (queue a chat message
+  in a project assigned to the agent), `POST /agent-chats/:id/heartbeat|events|result`
   (agent API key auth through `x-agent-key` or `Authorization: Bearer`)
 - `GET|POST /teams/:id/integrations`, `GET /teams/:id/integrations/catalog`,
   `GET /teams/:id/integrations/options`,
@@ -322,8 +325,8 @@ repository are still not ported or are simplified:
   analytics, notifications and project settings; workspace admin, team
   management, git connections, account security and god-mode screens use the
   API)
-- AI agent execution uses a single hosted chat completion call; MCP tool
-  calling inside the loop and streaming trace events are not implemented
+- AI agent trace events are stored in D1 and read by polling the events route;
+  token-by-token live streaming over a socket is not implemented
 - Document realtime collaboration, document assets and fine-grained document
   access controls
 - Notification delivery by email or Web Push (inbox notifications, preferences
