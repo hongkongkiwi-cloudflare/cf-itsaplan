@@ -10,8 +10,7 @@ use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::handlers::{bump_scope, find_user_by_email, find_user_by_id, one_of, UserLookupRow};
 use crate::util::{
-    all, batch, first, insert, parse_json, prep, require_optional_text, require_text, run,
-    ApiResponse, Val,
+    all, first, insert, parse_json, require_optional_text, require_text, run, ApiResponse, Val,
 };
 use crate::HttpReq;
 
@@ -265,21 +264,20 @@ pub async fn create_project(
     )
     .await?;
 
-    let db = crate::util::db(env)?;
     let default_permissions =
         serde_json::to_string(&DEFAULT_ROLE_PERMISSIONS).unwrap_or_else(|_| "[]".into());
-    let mut stmts = vec![
-        prep(
-            &db,
-            "INSERT INTO project_role (project_id, name, permissions, is_default) VALUES (?, 'Member', ?, 1)",
-            &[project_id.into(), default_permissions.into()],
-        )?,
-        prep(
-            &db,
-            "INSERT OR IGNORE INTO project_member (project_id, user_id, role) VALUES (?, ?, 'owner')",
-            &[project_id.into(), user.id.clone().into()],
-        )?,
-    ];
+    run(
+        env,
+        "INSERT INTO project_role (project_id, name, permissions, is_default) VALUES (?, 'Member', ?, 1)",
+        &[project_id.into(), default_permissions.into()],
+    )
+    .await?;
+    run(
+        env,
+        "INSERT OR IGNORE INTO project_member (project_id, user_id, role) VALUES (?, ?, 'owner')",
+        &[project_id.into(), user.id.clone().into()],
+    )
+    .await?;
     for (idx, (col_name, state_type)) in [
         ("Backlog", "backlog"),
         ("Todo", "unstarted"),
@@ -290,8 +288,8 @@ pub async fn create_project(
     .iter()
     .enumerate()
     {
-        stmts.push(prep(
-            &db,
+        run(
+            env,
             "INSERT INTO \"column\" (project_id, name, position, state_type) VALUES (?, ?, ?, ?)",
             &[
                 project_id.into(),
@@ -299,7 +297,8 @@ pub async fn create_project(
                 ((idx as f64) * 1000.0).into(),
                 (*state_type).into(),
             ],
-        )?);
+        )
+        .await?;
     }
     for (idx, (type_name, color)) in [
         ("Task", "#3b82f6"),
@@ -309,8 +308,8 @@ pub async fn create_project(
     .iter()
     .enumerate()
     {
-        stmts.push(prep(
-            &db,
+        run(
+            env,
             "INSERT INTO issue_type (project_id, name, color, position) VALUES (?, ?, ?, ?)",
             &[
                 project_id.into(),
@@ -318,9 +317,9 @@ pub async fn create_project(
                 (*color).into(),
                 ((idx as f64) * 1000.0).into(),
             ],
-        )?);
+        )
+        .await?;
     }
-    batch(env, stmts).await?;
 
     let access = project_access_by_id(env, user, project_id).await?;
     Ok(ApiResponse::created(json!({

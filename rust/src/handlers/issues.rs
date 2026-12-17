@@ -7,8 +7,8 @@ use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::handlers::{one_of, record_activity};
 use crate::util::{
-    all, batch, bucket, changes, first, insert, new_token, page_limit, page_offset, parse_json,
-    prep, query_bool, query_i64, require_text, run, ApiResponse, Val,
+    all, bucket, changes, first, insert, new_token, page_limit, page_offset, parse_json,
+    query_bool, query_i64, require_text, run, ApiResponse, Val,
 };
 use crate::HttpReq;
 
@@ -547,16 +547,14 @@ pub async fn create_issue(
         let mut unique: Vec<i64> = body.label_ids.clone();
         unique.sort_unstable();
         unique.dedup();
-        let db = crate::util::db(env)?;
-        let mut stmts = Vec::new();
         for label_id in unique {
-            stmts.push(prep(
-                &db,
+            run(
+                env,
                 "INSERT OR IGNORE INTO issue_label (issue_id, label_id) VALUES (?, ?)",
                 &[issue_id.into(), label_id.into()],
-            )?);
+            )
+            .await?;
         }
-        batch(env, stmts).await?;
     }
 
     record_activity(
@@ -1128,23 +1126,23 @@ pub async fn update_issue(
 
     if let Some(label_ids) = &body.label_ids {
         verify_labels(env, project_id, label_ids).await?;
-        let db = crate::util::db(env)?;
-        let mut stmts = vec![prep(
-            &db,
+        run(
+            env,
             "DELETE FROM issue_label WHERE issue_id = ?",
             &[issue.id.into()],
-        )?];
+        )
+        .await?;
         let mut unique = label_ids.clone();
         unique.sort_unstable();
         unique.dedup();
         for label_id in unique {
-            stmts.push(prep(
-                &db,
+            run(
+                env,
                 "INSERT OR IGNORE INTO issue_label (issue_id, label_id) VALUES (?, ?)",
                 &[issue.id.into(), label_id.into()],
-            )?);
+            )
+            .await?;
         }
-        batch(env, stmts).await?;
     }
 
     if sets.is_empty() && body.label_ids.is_none() {

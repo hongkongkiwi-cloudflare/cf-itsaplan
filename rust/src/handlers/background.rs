@@ -196,6 +196,18 @@ pub fn next_run_iso(cron: &str) -> Option<String> {
 // ---------- Jobs ----------
 
 pub async fn run_scheduled(env: &Env) {
+    let tenants = crate::handlers::tenants::tenant_routes(env).await;
+    for (id, route) in tenants {
+        crate::util::set_tenant_route(route);
+        run_tenant_jobs(env).await;
+        crate::util::clear_tenant_route();
+        if let Err(e) = crate::handlers::tenants::refresh_storage_for(env, &id).await {
+            worker::console_error!("scheduled storage check failed for {}: {}", id, e.message);
+        }
+    }
+}
+
+async fn run_tenant_jobs(env: &Env) {
     if let Err(e) = cleanup_expired(env).await {
         worker::console_error!("scheduled cleanup failed: {}", e.message);
     }

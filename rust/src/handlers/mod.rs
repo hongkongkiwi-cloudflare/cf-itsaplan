@@ -12,6 +12,7 @@ pub mod projects;
 pub mod push;
 pub mod runtime;
 pub mod sync;
+pub mod tenants;
 pub mod workspaces;
 
 use serde::Deserialize;

@@ -57,3 +57,19 @@ SCIM_TOKEN = "change-me"
 # IMPORT_ENCRYPTION_KEY = ""
 # Maximum issues processed per import job run.
 # IMPORT_BATCH_SIZE = "100"
+
+# Multi-tenant databases. Tenant rows live in the shared DB binding.
+# Point a tenant at its own D1 database with mode "binding" (add a named
+# [[d1_databases]] binding to this file) or mode "remote" (Cloudflare D1 API
+# with an account id, API token and database id). Automatic provisioning of
+# remote tenant databases uses these two values. Keep CF_API_TOKEN a secret.
+# CF_ACCOUNT_ID = ""
+# CF_API_TOKEN = ""
+# Header that selects a tenant. Defaults to x-tenant-id.
+# TENANT_HEADER = "x-tenant-id"
+# Set to "true" to treat the first label of a three-part host as a tenant id.
+# TENANT_SUBDOMAIN = "false"
+# Database id of the shared DB, used for storage size checks when set.
+# SHARED_DATABASE_ID = ""
+# Database size limit in bytes used for warnings and write blocking.
+# D1_MAX_BYTES = "10737418240"

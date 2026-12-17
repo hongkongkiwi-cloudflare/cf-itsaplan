@@ -1,7 +1,10 @@
+use std::cell::RefCell;
+
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde_json::Value;
 use worker::wasm_bindgen::JsValue;
-use worker::{Bucket, D1Database, D1PreparedStatement, D1Result, Env};
+use worker::{Bucket, D1Database, D1PreparedStatement, Env, Fetch, Headers, Method, Request, RequestInit};
 
 use crate::error::ApiError;
 
@@ -77,9 +80,53 @@ fn to_js(v: &Val) -> JsValue {
     }
 }
 
-pub fn db(env: &Env) -> Result<D1Database, ApiError> {
+#[derive(Clone, Debug)]
+pub enum TenantRoute {
+    Shared,
+    Binding(String),
+    Remote {
+        account_id: String,
+        database_id: String,
+        api_token: String,
+    },
+}
+
+thread_local! {
+    static CURRENT_ROUTE: RefCell<Option<TenantRoute>> = RefCell::new(None);
+}
+
+pub fn set_tenant_route(route: TenantRoute) {
+    CURRENT_ROUTE.with(|cell| *cell.borrow_mut() = Some(route));
+}
+
+pub fn clear_tenant_route() {
+    CURRENT_ROUTE.with(|cell| *cell.borrow_mut() = None);
+}
+
+pub fn current_tenant_route() -> TenantRoute {
+    CURRENT_ROUTE.with(|cell| cell.borrow().clone().unwrap_or(TenantRoute::Shared))
+}
+
+pub struct ExecResult {
+    pub changes: usize,
+    pub last_row_id: i64,
+}
+
+fn shared_db(env: &Env) -> Result<D1Database, ApiError> {
     env.d1("DB")
         .map_err(|e| ApiError::internal(format!("D1 binding: {e}")))
+}
+
+fn route_binding(env: &Env, route: &TenantRoute) -> Result<D1Database, ApiError> {
+    match route {
+        TenantRoute::Shared => shared_db(env),
+        TenantRoute::Binding(name) => env
+            .d1(name)
+            .map_err(|e| ApiError::internal(format!("D1 binding {name}: {e}"))),
+        TenantRoute::Remote { .. } => Err(ApiError::internal(
+            "A remote tenant database cannot be used as a binding",
+        )),
+    }
 }
 
 pub fn bucket(env: &Env) -> Result<Bucket, ApiError> {
@@ -91,7 +138,7 @@ pub fn var(env: &Env, key: &str) -> Option<String> {
     env.var(key).ok().map(|v| v.to_string())
 }
 
-pub fn prep(db: &D1Database, sql: &str, vals: &[Val]) -> Result<D1PreparedStatement, ApiError> {
+fn prep(db: &D1Database, sql: &str, vals: &[Val]) -> Result<D1PreparedStatement, ApiError> {
     let stmt = db.prepare(sql);
     if vals.is_empty() {
         return Ok(stmt);
@@ -102,7 +149,10 @@ pub fn prep(db: &D1Database, sql: &str, vals: &[Val]) -> Result<D1PreparedStatem
 }
 
 fn map_err(err: worker::Error) -> ApiError {
-    let msg = err.to_string();
+    map_message(&err.to_string())
+}
+
+fn map_message(msg: &str) -> ApiError {
     if msg.contains("UNIQUE constraint failed") {
         return ApiError::conflict("A record with the same unique value already exists");
     }
@@ -112,14 +162,124 @@ fn map_err(err: worker::Error) -> ApiError {
     ApiError::internal(format!("D1 query: {msg}"))
 }
 
+fn val_to_json(value: &Val) -> Value {
+    match value {
+        Val::Null => Value::Null,
+        Val::Int(i) => Value::from(*i),
+        Val::Real(f) => Value::from(*f),
+        Val::Text(s) => Value::from(s.clone()),
+        Val::Bool(b) => Value::from(if *b { 1 } else { 0 }),
+    }
+}
+
+async fn remote_query(
+    route: &TenantRoute,
+    sql: &str,
+    vals: &[Val],
+) -> Result<Value, ApiError> {
+    let TenantRoute::Remote {
+        account_id,
+        database_id,
+        api_token,
+    } = route
+    else {
+        return Err(ApiError::internal("A remote tenant database is required"));
+    };
+    let url = format!(
+        "https://api.cloudflare.com/client/v4/accounts/{account_id}/d1/database/{database_id}/query"
+    );
+    let params: Vec<Value> = vals.iter().map(val_to_json).collect();
+    let body = serde_json::json!({ "sql": sql, "params": params }).to_string();
+    let mut headers = Headers::new();
+    let _ = headers.set("content-type", "application/json");
+    let _ = headers.set("authorization", &format!("Bearer {}", api_token.trim()));
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_headers(headers)
+        .with_body(Some(JsValue::from_str(&body)));
+    let request = Request::new_with_init(&url, &init)
+        .map_err(|e| ApiError::internal(format!("D1 API request: {e}")))?;
+    let mut resp = Fetch::Request(request)
+        .send()
+        .await
+        .map_err(|e| ApiError::internal(format!("D1 API fetch: {e}")))?;
+    let status = resp.status_code();
+    let text = resp.text().await.unwrap_or_default();
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|_| ApiError::internal(format!("D1 API HTTP {status}: invalid JSON")))?;
+    if !(200..300).contains(&status)
+        || value.get("success").and_then(|v| v.as_bool()) == Some(false)
+    {
+        let message = value
+            .get("errors")
+            .and_then(|errors| errors.get(0))
+            .and_then(|error| error.get("message"))
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        return Err(map_message(&message));
+    }
+    Ok(value)
+}
+
+async fn binding_first<T: DeserializeOwned>(
+    db: &D1Database,
+    sql: &str,
+    vals: &[Val],
+) -> Result<Option<T>, ApiError> {
+    let stmt = prep(db, sql, vals)?;
+    stmt.first::<T>(None).await.map_err(map_err)
+}
+
+async fn binding_all<T: DeserializeOwned>(
+    db: &D1Database,
+    sql: &str,
+    vals: &[Val],
+) -> Result<Vec<T>, ApiError> {
+    let stmt = prep(db, sql, vals)?;
+    let result = stmt.all().await.map_err(map_err)?;
+    result.results::<T>().map_err(map_err)
+}
+
+async fn binding_run(
+    db: &D1Database,
+    sql: &str,
+    vals: &[Val],
+) -> Result<ExecResult, ApiError> {
+    let stmt = prep(db, sql, vals)?;
+    let result = stmt.run().await.map_err(map_err)?;
+    let meta = result.meta().ok().flatten();
+    Ok(ExecResult {
+        changes: meta
+            .as_ref()
+            .and_then(|m| m.changes)
+            .map(|c| c as usize)
+            .unwrap_or(0),
+        last_row_id: meta.and_then(|m| m.last_row_id).unwrap_or(0),
+    })
+}
+
 pub async fn first<T: DeserializeOwned>(
     env: &Env,
     sql: &str,
     vals: &[Val],
 ) -> Result<Option<T>, ApiError> {
-    let db = db(env)?;
-    let stmt = prep(&db, sql, vals)?;
-    stmt.first::<T>(None).await.map_err(map_err)
+    let route = current_tenant_route();
+    match &route {
+        TenantRoute::Remote { .. } => {
+            let value = remote_query(&route, sql, vals).await?;
+            let Some(row) = value.pointer("/result/0/results/0").cloned() else {
+                return Ok(None);
+            };
+            serde_json::from_value(row)
+                .map(Some)
+                .map_err(|e| ApiError::internal(format!("D1 decode: {e}")))
+        }
+        _ => {
+            let db = route_binding(env, &route)?;
+            binding_first(&db, sql, vals).await
+        }
+    }
 }
 
 pub async fn all<T: DeserializeOwned>(
@@ -127,41 +287,93 @@ pub async fn all<T: DeserializeOwned>(
     sql: &str,
     vals: &[Val],
 ) -> Result<Vec<T>, ApiError> {
-    let db = db(env)?;
-    let stmt = prep(&db, sql, vals)?;
-    let result = stmt.all().await.map_err(map_err)?;
-    result.results::<T>().map_err(map_err)
+    let route = current_tenant_route();
+    match &route {
+        TenantRoute::Remote { .. } => {
+            let value = remote_query(&route, sql, vals).await?;
+            let rows = value
+                .pointer("/result/0/results")
+                .cloned()
+                .unwrap_or_else(|| Value::Array(Vec::new()));
+            serde_json::from_value(rows)
+                .map_err(|e| ApiError::internal(format!("D1 decode: {e}")))
+        }
+        _ => {
+            let db = route_binding(env, &route)?;
+            binding_all(&db, sql, vals).await
+        }
+    }
 }
 
-pub async fn run(env: &Env, sql: &str, vals: &[Val]) -> Result<D1Result, ApiError> {
-    let db = db(env)?;
-    let stmt = prep(&db, sql, vals)?;
-    stmt.run().await.map_err(map_err)
+pub async fn run(env: &Env, sql: &str, vals: &[Val]) -> Result<ExecResult, ApiError> {
+    let route = current_tenant_route();
+    match &route {
+        TenantRoute::Remote { .. } => {
+            let value = remote_query(&route, sql, vals).await?;
+            let meta = value.pointer("/result/0/meta").cloned().unwrap_or(Value::Null);
+            Ok(ExecResult {
+                changes: meta
+                    .get("changes")
+                    .and_then(|v| v.as_i64())
+                    .map(|c| c.max(0) as usize)
+                    .unwrap_or(0),
+                last_row_id: meta
+                    .get("last_row_id")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0),
+            })
+        }
+        _ => {
+            let db = route_binding(env, &route)?;
+            binding_run(&db, sql, vals).await
+        }
+    }
 }
 
 /// Runs an INSERT and returns the new rowid.
 pub async fn insert(env: &Env, sql: &str, vals: &[Val]) -> Result<i64, ApiError> {
     let result = run(env, sql, vals).await?;
-    result
-        .meta()
-        .ok()
-        .flatten()
-        .and_then(|m| m.last_row_id)
-        .ok_or_else(|| ApiError::internal("INSERT returned no last_row_id"))
+    if result.last_row_id == 0 {
+        return Err(ApiError::internal("INSERT returned no last_row_id"));
+    }
+    Ok(result.last_row_id)
 }
 
-pub fn changes(result: &D1Result) -> usize {
-    result
-        .meta()
-        .ok()
-        .flatten()
-        .and_then(|m| m.changes)
-        .unwrap_or(0)
+pub fn changes(result: &ExecResult) -> usize {
+    result.changes
 }
 
-pub async fn batch(env: &Env, stmts: Vec<D1PreparedStatement>) -> Result<Vec<D1Result>, ApiError> {
-    let db = db(env)?;
-    db.batch(stmts).await.map_err(map_err)
+// Shared database helpers for the tenant registry. These bypass the tenant
+// route and always use the `DB` binding.
+
+pub async fn shared_first<T: DeserializeOwned>(
+    env: &Env,
+    sql: &str,
+    vals: &[Val],
+) -> Result<Option<T>, ApiError> {
+    let db = shared_db(env)?;
+    binding_first(&db, sql, vals).await
+}
+
+pub async fn shared_all<T: DeserializeOwned>(
+    env: &Env,
+    sql: &str,
+    vals: &[Val],
+) -> Result<Vec<T>, ApiError> {
+    let db = shared_db(env)?;
+    binding_all(&db, sql, vals).await
+}
+
+pub async fn shared_run(env: &Env, sql: &str, vals: &[Val]) -> Result<ExecResult, ApiError> {
+    let db = shared_db(env)?;
+    binding_run(&db, sql, vals).await
+}
+
+pub async fn shared_rows(env: &Env, sql: &str) -> Result<Vec<Value>, ApiError> {
+    let db = shared_db(env)?;
+    let stmt = db.prepare(sql);
+    let result = stmt.all().await.map_err(map_err)?;
+    result.results::<Value>().map_err(map_err)
 }
 
 pub fn parse_json<T: DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {

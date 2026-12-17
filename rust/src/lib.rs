@@ -18,10 +18,11 @@ use crate::access::{accessible_projects, resolve_project_key};
 use crate::error::ApiError;
 use crate::handlers::{
     background, docs, extras, fields, git, issues, oauth, passkey, platform, projects, runtime,
-    sync,
-    workspaces,
+    sync, tenants, workspaces,
 };
-use crate::util::{first, parse_id, var, ApiResponse};
+use crate::util::{
+    clear_tenant_route, first, parse_id, set_tenant_route, var, ApiResponse,
+};
 
 pub struct HttpReq {
     pub method: String,
@@ -144,6 +145,7 @@ fn is_api_path(path: &str) -> bool {
             | "avatars"
             | "oauth"
             | "jobs"
+            | "admin"
             | ".well-known"
     )
 }
@@ -159,6 +161,39 @@ async fn dispatch(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
     let seg = segs.as_slice();
 
     match (req.method.as_str(), seg) {
+        // Multi-tenant administration (instance owner only)
+        ("GET", ["admin", "tenants"]) => {
+            let user = auth::require_auth(env, req).await?;
+            return tenants::list(env, &user).await;
+        }
+        ("POST", ["admin", "tenants"]) => {
+            let user = auth::require_auth(env, req).await?;
+            return tenants::create(env, &user, req).await;
+        }
+        ("GET", ["admin", "tenants", id]) => {
+            let user = auth::require_auth(env, req).await?;
+            return tenants::get(env, &user, id).await;
+        }
+        ("PATCH", ["admin", "tenants", id]) => {
+            let user = auth::require_auth(env, req).await?;
+            return tenants::update(env, &user, id, req).await;
+        }
+        ("DELETE", ["admin", "tenants", id]) => {
+            let user = auth::require_auth(env, req).await?;
+            return tenants::delete(env, &user, id).await;
+        }
+        ("POST", ["admin", "tenants", id, "provision"]) => {
+            let user = auth::require_auth(env, req).await?;
+            return tenants::provision(env, &user, id).await;
+        }
+        ("POST", ["admin", "tenants", id, "migrate"]) => {
+            let user = auth::require_auth(env, req).await?;
+            return tenants::migrate(env, &user, id, req).await;
+        }
+        ("GET", ["admin", "tenants", id, "usage"]) => {
+            let user = auth::require_auth(env, req).await?;
+            return tenants::usage(env, &user, id).await;
+        }
         ("POST", ["mcp"]) => return runtime::handle_mcp(env, req).await,
         ("POST", ["jobs", "run"]) => {
             let user = auth::require_auth(env, req).await?;
@@ -1747,6 +1782,8 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> worker::Result<Resp
         "content-type",
         "x-hub-signature-256",
         "x-github-event",
+        "x-tenant-id",
+        "x-forwarded-host",
     ] {
         if let Ok(Some(value)) = worker_headers.get(name) {
             headers.insert(name.to_string(), value);
@@ -1789,7 +1826,7 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> worker::Result<Resp
                     )
                     .header(
                         "access-control-allow-headers",
-                        "Content-Type, Authorization, x-api-key",
+                        "Content-Type, Authorization, x-api-key, x-tenant-id",
                     )
                     .header("vary", "Origin")
                     .header("access-control-max-age", "86400");
@@ -1808,10 +1845,43 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> worker::Result<Resp
         ));
     }
 
+    let tenant = match tenants::resolve_request_tenant(&env, &http).await {
+        Ok(t) => t,
+        Err(e) => {
+            return into_worker_response(ApiResponse::bytes(
+                e.status,
+                "application/json",
+                e.to_json().into_bytes(),
+            ));
+        }
+    };
+    let is_write = matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
+    if tenant.storage_status == "full"
+        && is_write
+        && !http.path.starts_with("/admin/")
+        && !http.path.starts_with("/api/auth/")
+    {
+        let err = ApiError::new(
+            507,
+            "Tenant database storage is full. Contact the instance owner.",
+        )
+        .code("TENANT_STORAGE_FULL");
+        return into_worker_response(ApiResponse::bytes(
+            507,
+            "application/json",
+            err.to_json().into_bytes(),
+        ));
+    }
+    set_tenant_route(tenant.route.clone());
     let mut resp = match dispatch(&env, &http).await {
         Ok(r) => r,
         Err(e) => ApiResponse::bytes(e.status, "application/json", e.to_json().into_bytes()),
     };
+    clear_tenant_route();
+    resp = resp.header("x-itsaplan-tenant", &tenant.id);
+    if tenant.storage_status != "ok" {
+        resp = resp.header("x-itsaplan-storage-warning", &tenant.storage_status);
+    }
 
     if let Some(req_origin) = http.header("origin") {
         let allowed = trusted_origins(&env, &http);
