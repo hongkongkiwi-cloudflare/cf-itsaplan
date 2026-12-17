@@ -1,0 +1,1455 @@
+use serde::Deserialize;
+use serde_json::{json, Value};
+use worker::wasm_bindgen::JsValue;
+use worker::{Env, Fetch, Headers, Method, Request, RequestInit};
+
+use crate::util::{all, first, insert, run, var};
+
+// ---------- Time helpers (UTC, epoch minute based) ----------
+
+fn now_minutes() -> i64 {
+    (worker::Date::now().as_millis() as i64).div_euclid(60_000)
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn format_iso(min: i64) -> String {
+    let (y, mo, d) = civil_from_days(min.div_euclid(1440));
+    let rem = min.rem_euclid(1440);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:00.000Z",
+        y,
+        mo,
+        d,
+        rem / 60,
+        rem % 60
+    )
+}
+
+fn parse_iso_minutes(s: &str) -> Option<i64> {
+    if s.len() < 16 {
+        return None;
+    }
+    let y: i64 = s[0..4].parse().ok()?;
+    let mo: u32 = s[5..7].parse().ok()?;
+    let d: u32 = s[8..10].parse().ok()?;
+    let h: i64 = s[11..13].parse().ok()?;
+    let mi: i64 = s[14..16].parse().ok()?;
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 {
+        return None;
+    }
+    Some(days_from_civil(y, mo, d) * 1440 + h * 60 + mi)
+}
+
+fn next_cycle_name(name: &str) -> String {
+    let trimmed = name.trim_end();
+    let mut from = trimmed.len();
+    while from > 0 && trimmed.as_bytes()[from - 1].is_ascii_digit() {
+        from -= 1;
+    }
+    if from == trimmed.len() {
+        return format!("{name} 2");
+    }
+    match trimmed[from..].parse::<i64>() {
+        Ok(n) => format!("{}{}", &trimmed[..from], n + 1),
+        Err(_) => format!("{name} 2"),
+    }
+}
+
+// ---------- Minimal 5-field cron ----------
+
+struct CronSpec {
+    minutes: Vec<u32>,
+    hours: Vec<u32>,
+    doms: Vec<u32>,
+    months: Vec<u32>,
+    dows: Vec<u32>,
+    dom_any: bool,
+    dow_any: bool,
+}
+
+fn parse_cron_field(raw: &str, min: u32, max: u32) -> Option<Vec<u32>> {
+    let mut out: Vec<u32> = Vec::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        let (range, step) = match part.split_once('/') {
+            Some((r, s)) => (r, s.parse::<u32>().ok().filter(|n| *n > 0)?),
+            None => (part, 1),
+        };
+        let (lo, hi) = if range == "*" || range == "?" {
+            (min, max)
+        } else if let Some((a, b)) = range.split_once('-') {
+            (a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)
+        } else {
+            let v = range.parse::<u32>().ok()?;
+            (v, v)
+        };
+        if lo > hi || lo < min || hi > max {
+            return None;
+        }
+        let mut v = lo;
+        while v <= hi {
+            out.push(v);
+            v += step;
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    Some(out)
+}
+
+fn parse_cron(expr: &str) -> Option<CronSpec> {
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    if fields.len() != 5 {
+        return None;
+    }
+    let minutes = parse_cron_field(fields[0], 0, 59)?;
+    let hours = parse_cron_field(fields[1], 0, 23)?;
+    let doms = parse_cron_field(fields[2], 1, 31)?;
+    let months = parse_cron_field(fields[3], 1, 12)?;
+    let mut dows = parse_cron_field(fields[4], 0, 7)?;
+    for d in dows.iter_mut() {
+        if *d == 7 {
+            *d = 0;
+        }
+    }
+    dows.sort_unstable();
+    dows.dedup();
+    let dom_any = fields[2].trim() == "*" || fields[2].trim() == "?";
+    let dow_any = fields[4].trim() == "*" || fields[4].trim() == "?";
+    Some(CronSpec {
+        minutes,
+        hours,
+        doms,
+        months,
+        dows,
+        dom_any,
+        dow_any,
+    })
+}
+
+fn cron_next(spec: &CronSpec, from_min: i64) -> Option<i64> {
+    let start_day = from_min.div_euclid(1440);
+    for offset in 0..=731 {
+        let day = start_day + offset;
+        let (_y, month, dom) = civil_from_days(day);
+        if !spec.months.contains(&month) {
+            continue;
+        }
+        let dow = ((day + 4).rem_euclid(7)) as u32;
+        let dom_ok = spec.doms.contains(&dom);
+        let dow_ok = spec.dows.contains(&dow);
+        let day_ok = if spec.dom_any && spec.dow_any {
+            true
+        } else if spec.dom_any {
+            dow_ok
+        } else if spec.dow_any {
+            dom_ok
+        } else {
+            dom_ok || dow_ok
+        };
+        if !day_ok {
+            continue;
+        }
+        for h in &spec.hours {
+            for m in &spec.minutes {
+                let candidate = day * 1440 + (*h as i64) * 60 + (*m as i64);
+                if candidate > from_min {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn next_run_iso(cron: &str) -> Option<String> {
+    let spec = parse_cron(cron)?;
+    cron_next(&spec, now_minutes()).map(format_iso)
+}
+
+// ---------- Jobs ----------
+
+pub async fn run_scheduled(env: &Env) {
+    if let Err(e) = cleanup_expired(env).await {
+        worker::console_error!("scheduled cleanup failed: {}", e.message);
+    }
+    if let Err(e) = auto_archive(env).await {
+        worker::console_error!("scheduled auto-archive failed: {}", e.message);
+    }
+    if let Err(e) = roll_over_cycles(env).await {
+        worker::console_error!("scheduled cycle rollover failed: {}", e.message);
+    }
+    if let Err(e) = enqueue_due_schedules(env).await {
+        worker::console_error!("scheduled agent schedules failed: {}", e.message);
+    }
+    if let Err(e) = process_import_jobs(env).await {
+        worker::console_error!("scheduled import jobs failed: {}", e.message);
+    }
+    if let Err(e) = process_agent_chats(env).await {
+        worker::console_error!("scheduled agent chats failed: {}", e.message);
+    }
+}
+
+async fn cleanup_expired(env: &Env) -> Result<(), crate::error::ApiError> {
+    let now = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')";
+    run(
+        env,
+        &format!("DELETE FROM session WHERE expires_at <= {now}"),
+        &[],
+    )
+    .await?;
+    run(
+        env,
+        &format!("DELETE FROM api_key WHERE expires_at IS NOT NULL AND expires_at <= {now}"),
+        &[],
+    )
+    .await?;
+    run(
+        env,
+        &format!("DELETE FROM share_link WHERE expires_at IS NOT NULL AND expires_at <= {now}"),
+        &[],
+    )
+    .await?;
+    run(
+        env,
+        "DELETE FROM link_preview WHERE fetched_at IS NOT NULL AND fetched_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days')",
+        &[],
+    )
+    .await?;
+    run(
+        env,
+        &format!("DELETE FROM oauth_code WHERE expires_at <= {now}"),
+        &[],
+    )
+    .await?;
+    run(
+        env,
+        &format!("DELETE FROM oauth_token WHERE expires_at <= {now}"),
+        &[],
+    )
+    .await?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct SettingRow {
+    project_id: i64,
+    value: String,
+}
+
+#[derive(Deserialize)]
+struct IssueRef {
+    id: i64,
+    project_id: i64,
+}
+
+async fn auto_archive(env: &Env) -> Result<(), crate::error::ApiError> {
+    let settings: Vec<SettingRow> = all(
+        env,
+        "SELECT project_id, value FROM project_setting WHERE key = 'auto_archive'",
+        &[],
+    )
+    .await?;
+    for setting in settings {
+        let value: Value = serde_json::from_str(&setting.value).unwrap_or_else(|_| json!({}));
+        let completed = value
+            .get("completedDays")
+            .and_then(|v| v.as_i64())
+            .filter(|d| *d > 0);
+        let canceled = value
+            .get("canceledDays")
+            .and_then(|v| v.as_i64())
+            .filter(|d| *d > 0);
+        for (state, days) in [("completed", completed), ("canceled", canceled)] {
+            let Some(days) = days else { continue };
+            let modifier = format!("-{days} days");
+            let rows: Vec<IssueRef> = all(
+                env,
+                "SELECT i.id, i.project_id FROM issue i JOIN \"column\" c ON c.id = i.column_id JOIN project p ON p.id = i.project_id WHERE i.project_id = ? AND i.archived_at IS NULL AND p.archived_at IS NULL AND c.state_type = ? AND i.updated_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?)",
+                &[setting.project_id.into(), state.into(), modifier.into()],
+            )
+            .await?;
+            for row in rows {
+                run(
+                    env,
+                    "UPDATE issue SET archived_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+                    &[row.id.into()],
+                )
+                .await?;
+                run(
+                    env,
+                    "INSERT INTO issue_activity (issue_id, actor_user_id, action) VALUES (?, NULL, 'archived')",
+                    &[row.id.into()],
+                )
+                .await?;
+                let _ = crate::handlers::bump_scope(
+                    env,
+                    &format!("board:{}", row.project_id),
+                    row.project_id,
+                )
+                .await;
+                crate::handlers::platform::emit_issue_event(
+                    env,
+                    row.project_id,
+                    "issue.updated",
+                    row.id,
+                )
+                .await;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct CycleRow {
+    id: i64,
+    project_id: i64,
+    name: String,
+    starts_at: Option<String>,
+    ends_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct IdRow {
+    id: i64,
+}
+
+#[derive(Deserialize)]
+struct ProjectFlags {
+    archived_at: Option<String>,
+    cycles_enabled: i64,
+}
+
+async fn roll_over_cycles(env: &Env) -> Result<(), crate::error::ApiError> {
+    let cycles: Vec<CycleRow> = all(
+        env,
+        "SELECT id, project_id, name, starts_at, ends_at FROM cycle WHERE ends_at IS NOT NULL AND substr(ends_at, 1, 10) < date('now') ORDER BY id LIMIT 50",
+        &[],
+    )
+    .await?;
+    for cycle in cycles {
+        let project: Option<ProjectFlags> = first(
+            env,
+            "SELECT archived_at, cycles_enabled FROM project WHERE id = ?",
+            &[cycle.project_id.into()],
+        )
+        .await?;
+        let Some(project) = project else { continue };
+        if project.archived_at.is_some() || project.cycles_enabled == 0 {
+            continue;
+        }
+        let open: Vec<IdRow> = all(
+            env,
+            "SELECT i.id FROM issue i JOIN \"column\" c ON c.id = i.column_id WHERE i.cycle_id = ? AND i.archived_at IS NULL AND c.state_type NOT IN ('completed', 'canceled') ORDER BY i.id",
+            &[cycle.id.into()],
+        )
+        .await?;
+        if open.is_empty() {
+            continue;
+        }
+        let ended_date = cycle
+            .ends_at
+            .as_deref()
+            .map(|s| s.chars().take(10).collect::<String>())
+            .unwrap_or_default();
+        let next: Option<IdRow> = first(
+            env,
+            "SELECT id FROM cycle WHERE project_id = ? AND id <> ? AND substr(COALESCE(starts_at, ''), 1, 10) > ? ORDER BY starts_at, id LIMIT 1",
+            &[
+                cycle.project_id.into(),
+                cycle.id.into(),
+                ended_date.clone().into(),
+            ],
+        )
+        .await?;
+        let target_id = match next {
+            Some(row) => row.id,
+            None => {
+                let today_min = now_minutes();
+                let (y, mo, d) = civil_from_days(today_min.div_euclid(1440));
+                let today = format!("{y:04}-{mo:02}-{d:02}");
+                let length = match (
+                    cycle.starts_at.as_deref().and_then(parse_iso_minutes),
+                    cycle.ends_at.as_deref().and_then(parse_iso_minutes),
+                ) {
+                    (Some(start), Some(end)) if end > start => (end - start) / 1440,
+                    _ => 14,
+                };
+                let end_day = days_from_civil(y, mo, d) + length;
+                let (ey, emo, ed) = civil_from_days(end_day);
+                let ends_at = format!("{ey:04}-{emo:02}-{ed:02}");
+                #[derive(Deserialize)]
+                struct NumberRow {
+                    max_number: Option<i64>,
+                }
+                let number = first::<NumberRow>(
+                    env,
+                    "SELECT MAX(number) AS max_number FROM cycle WHERE project_id = ?",
+                    &[cycle.project_id.into()],
+                )
+                .await?
+                .and_then(|r| r.max_number)
+                .unwrap_or(0)
+                    + 1;
+                insert(
+                    env,
+                    "INSERT INTO cycle (project_id, name, number, starts_at, ends_at) VALUES (?, ?, ?, ?, ?)",
+                    &[
+                        cycle.project_id.into(),
+                        next_cycle_name(&cycle.name).into(),
+                        number.into(),
+                        today.into(),
+                        ends_at.into(),
+                    ],
+                )
+                .await?
+            }
+        };
+        let mut moved = 0usize;
+        for row in &open {
+            run(
+                env,
+                "UPDATE issue SET cycle_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+                &[target_id.into(), row.id.into()],
+            )
+            .await?;
+            moved += 1;
+        }
+        if moved > 0 {
+            let _ = crate::handlers::bump_scope(
+                env,
+                &format!("board:{}", cycle.project_id),
+                cycle.project_id,
+            )
+            .await;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct ScheduleRow {
+    id: i64,
+    agent_id: i64,
+    project_id: Option<i64>,
+    prompt: String,
+    cron: String,
+    next_run_at: Option<String>,
+}
+
+async fn enqueue_due_schedules(env: &Env) -> Result<(), crate::error::ApiError> {
+    let now = now_minutes();
+    let rows: Vec<ScheduleRow> = all(
+        env,
+        "SELECT s.id, s.agent_id, s.project_id, s.prompt, s.cron, s.next_run_at FROM agent_schedule s JOIN agent a ON a.id = s.agent_id JOIN project p ON p.id = s.project_id WHERE s.enabled = 1 AND a.enabled = 1 AND p.archived_at IS NULL AND (s.next_run_at IS NULL OR s.next_run_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) ORDER BY s.id LIMIT 50",
+        &[],
+    )
+    .await?;
+    for row in rows {
+        let Some(spec) = parse_cron(&row.cron) else {
+            run(
+                env,
+                "UPDATE agent_schedule SET enabled = 0 WHERE id = ?",
+                &[row.id.into()],
+            )
+            .await?;
+            continue;
+        };
+        let next = match cron_next(&spec, now) {
+            Some(m) => format_iso(m),
+            None => {
+                run(
+                    env,
+                    "UPDATE agent_schedule SET enabled = 0 WHERE id = ?",
+                    &[row.id.into()],
+                )
+                .await?;
+                continue;
+            }
+        };
+        let due = row
+            .next_run_at
+            .as_deref()
+            .and_then(parse_iso_minutes)
+            .map(|m| m <= now)
+            .unwrap_or(false);
+        if !due {
+            run(
+                env,
+                "UPDATE agent_schedule SET next_run_at = ? WHERE id = ?",
+                &[next.into(), row.id.into()],
+            )
+            .await?;
+            continue;
+        }
+        let content = if row.prompt.trim().is_empty() {
+            "Scheduled run".to_string()
+        } else {
+            row.prompt.clone()
+        };
+        let message_id = insert(
+            env,
+            "INSERT INTO agent_chat_message (agent_id, project_id, user_id, role, content, status) VALUES (?, ?, NULL, 'user', ?, 'queued')",
+            &[
+                row.agent_id.into(),
+                row.project_id.into(),
+                content.clone().into(),
+            ],
+        )
+        .await?;
+        let due_at = row.next_run_at.clone().unwrap_or_else(|| format_iso(now));
+        run(
+            env,
+            "UPDATE agent_schedule SET last_run_at = ?, next_run_at = ? WHERE id = ?",
+            &[due_at.into(), next.into(), row.id.into()],
+        )
+        .await?;
+        let _ = insert(
+            env,
+            "INSERT INTO agent_chat_event (message_id, kind, data) VALUES (?, 'status', ?)",
+            &[
+                message_id.into(),
+                json!({ "status": "queued", "scheduleId": row.id })
+                    .to_string()
+                    .into(),
+            ],
+        )
+        .await;
+    }
+    Ok(())
+}
+
+// ---------- Import jobs ----------
+
+#[derive(Deserialize)]
+struct ImportJobRow {
+    id: i64,
+    project_id: i64,
+    source: String,
+    config: String,
+}
+
+fn str_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some(s) = value.get(*key).and_then(|v| v.as_str()) {
+            if !s.trim().is_empty() {
+                return Some(s.trim());
+            }
+        }
+    }
+    None
+}
+
+async fn ensure_column(
+    env: &Env,
+    project_id: i64,
+    name: &str,
+    state_type: &str,
+    position: f64,
+) -> Result<i64, crate::error::ApiError> {
+    let existing: Option<IdRow> = first(
+        env,
+        "SELECT id FROM \"column\" WHERE project_id = ? AND name = ?",
+        &[project_id.into(), name.into()],
+    )
+    .await?;
+    if let Some(row) = existing {
+        return Ok(row.id);
+    }
+    let state = match state_type {
+        "backlog" | "unstarted" | "started" | "completed" | "canceled" => state_type,
+        _ => "unstarted",
+    };
+    insert(
+        env,
+        "INSERT INTO \"column\" (project_id, name, position, state_type) VALUES (?, ?, ?, ?)",
+        &[
+            project_id.into(),
+            name.into(),
+            position.into(),
+            state.into(),
+        ],
+    )
+    .await
+}
+
+async fn ensure_named(
+    env: &Env,
+    table: &str,
+    project_id: i64,
+    name: &str,
+) -> Result<i64, crate::error::ApiError> {
+    let existing: Option<IdRow> = first(
+        env,
+        &format!("SELECT id FROM {table} WHERE project_id = ? AND name = ?"),
+        &[project_id.into(), name.into()],
+    )
+    .await?;
+    if let Some(row) = existing {
+        return Ok(row.id);
+    }
+    insert(
+        env,
+        &format!("INSERT INTO {table} (project_id, name) VALUES (?, ?)"),
+        &[project_id.into(), name.into()],
+    )
+    .await
+}
+
+async fn process_import_jobs(env: &Env) -> Result<(), crate::error::ApiError> {
+    let jobs: Vec<ImportJobRow> = all(
+        env,
+        "SELECT id, project_id, source, config FROM import_job WHERE status = 'pending' ORDER BY id LIMIT 5",
+        &[],
+    )
+    .await?;
+    for job in jobs {
+        match import_job(env, &job).await {
+            Ok(count) => {
+                run(
+                    env,
+                    "UPDATE import_job SET status = 'completed', total = ?, processed = ?, error = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+                    &[count.into(), count.into(), job.id.into()],
+                )
+                .await?;
+            }
+            Err(message) => {
+                run(
+                    env,
+                    "UPDATE import_job SET status = 'failed', error = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+                    &[message.into(), job.id.into()],
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn http_json(
+    url: &str,
+    method: Method,
+    headers: &[(&str, &str)],
+    body: Option<String>,
+) -> Result<Value, String> {
+    let mut h = Headers::new();
+    let _ = h.set("accept", "application/json");
+    if body.is_some() {
+        let _ = h.set("content-type", "application/json");
+    }
+    for (name, value) in headers {
+        let _ = h.set(name, value);
+    }
+    let mut init = RequestInit::new();
+    init.with_method(method).with_headers(h);
+    if let Some(text) = body {
+        init.with_body(Some(JsValue::from_str(&text)));
+    }
+    let request = Request::new_with_init(url, &init).map_err(|e| e.to_string())?;
+    let mut resp = Fetch::Request(request)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status_code();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "Source HTTP {status}: {}",
+            text.chars().take(300).collect::<String>()
+        ));
+    }
+    if text.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(&text).map_err(|e| format!("Invalid source JSON: {e}"))
+}
+
+fn linear_state_type(raw: &str) -> &'static str {
+    match raw.to_lowercase().as_str() {
+        "backlog" => "backlog",
+        "started" | "inprogress" | "in_progress" => "started",
+        "completed" | "done" => "completed",
+        "canceled" | "cancelled" => "canceled",
+        _ => "unstarted",
+    }
+}
+
+fn trello_state_type(name: &str) -> &'static str {
+    let lower = name.to_lowercase();
+    if lower.contains("done") || lower.contains("complete") {
+        "completed"
+    } else if lower.contains("cancel") {
+        "canceled"
+    } else if lower.contains("progress") || lower.contains("doing") || lower.contains("review") {
+        "started"
+    } else if lower.contains("backlog") || lower.contains("idea") {
+        "backlog"
+    } else {
+        "unstarted"
+    }
+}
+
+async fn remote_plane(config: &Value) -> Result<Value, String> {
+    let base = str_field(config, &["baseUrl", "base_url"]).ok_or("baseUrl is required")?;
+    let token =
+        str_field(config, &["apiToken", "api_token", "token"]).ok_or("apiToken is required")?;
+    let slug = str_field(config, &["workspaceSlug", "workspace_slug"])
+        .ok_or("workspaceSlug is required")?;
+    let project = str_field(config, &["planeProjectId", "plane_project_id"])
+        .ok_or("planeProjectId is required")?;
+    let root = format!(
+        "{}/api/v1/workspaces/{}/projects/{}",
+        base.trim_end_matches('/'),
+        slug,
+        project
+    );
+    let auth = [("x-api-key", token)];
+    let states_val = http_json(
+        &format!("{root}/states/?per_page=100"),
+        Method::Get,
+        &auth,
+        None,
+    )
+    .await?;
+    let state_rows: Vec<Value> = match &states_val {
+        Value::Array(items) => items.clone(),
+        _ => states_val
+            .get("results")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default(),
+    };
+    let mut columns: Vec<Value> = Vec::new();
+    let mut state_to_column: std::collections::HashMap<String, (i64, String)> =
+        std::collections::HashMap::new();
+    for (index, state) in state_rows.iter().enumerate() {
+        let name = str_field(state, &["name"]).unwrap_or("Unnamed");
+        let group = str_field(state, &["group", "state_group", "category"]).unwrap_or("unstarted");
+        let state_type = linear_state_type(group);
+        let id = index as i64;
+        columns.push(
+            json!({ "id": id, "name": name, "stateType": state_type, "position": index as f64 }),
+        );
+        if let Some(sid) = str_field(state, &["id"]) {
+            state_to_column.insert(sid.to_string(), (id, name.to_string()));
+        }
+    }
+    let labels_val = http_json(
+        &format!("{root}/labels/?per_page=100"),
+        Method::Get,
+        &auth,
+        None,
+    )
+    .await?;
+    let label_rows: Vec<Value> = match &labels_val {
+        Value::Array(items) => items.clone(),
+        _ => labels_val
+            .get("results")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default(),
+    };
+    let mut labels: Vec<Value> = Vec::new();
+    let mut label_names: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for label in &label_rows {
+        if let Some(name) = str_field(label, &["name"]) {
+            labels.push(json!({ "name": name }));
+            if let Some(id) = str_field(label, &["id"]) {
+                label_names.insert(id.to_string(), name.to_string());
+            }
+        }
+    }
+    let mut issues: Vec<Value> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..10 {
+        let mut url = format!("{root}/issues/?per_page=100&expand=state,labels");
+        if let Some(c) = &cursor {
+            url.push_str(&format!("&cursor={c}"));
+        }
+        let page = http_json(&url, Method::Get, &auth, None).await?;
+        let items: Vec<Value> = match &page {
+            Value::Array(items) => items.clone(),
+            _ => page
+                .get("results")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default(),
+        };
+        for item in &items {
+            let title = str_field(item, &["name", "title"]).unwrap_or("");
+            if title.is_empty() {
+                continue;
+            }
+            let description = str_field(
+                item,
+                &["description_stripped", "description_html", "description"],
+            )
+            .unwrap_or("");
+            let priority = match str_field(item, &["priority"]).unwrap_or("none") {
+                "urgent" => "urgent",
+                "high" => "high",
+                "medium" => "medium",
+                "low" => "low",
+                _ => "none",
+            };
+            let state_id = item
+                .get("state")
+                .and_then(|s| {
+                    s.as_str()
+                        .map(String::from)
+                        .or_else(|| str_field(s, &["id"]).map(String::from))
+                })
+                .or_else(|| str_field(item, &["state_id", "state"]).map(String::from));
+            let column = state_id
+                .as_deref()
+                .and_then(|id| state_to_column.get(id))
+                .cloned();
+            let issue_labels: Vec<String> = item
+                .get("labels")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|l| {
+                            l.as_str().map(String::from).or_else(|| {
+                                str_field(l, &["id"]).and_then(|id| label_names.get(id).cloned())
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            issues.push(json!({
+                "title": title,
+                "description": description,
+                "priority": priority,
+                "columnName": column.as_ref().map(|c| c.1.clone()),
+                "columnId": column.as_ref().map(|c| c.0),
+                "labels": issue_labels,
+            }));
+        }
+        let next = page
+            .get("next_cursor")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let more = page
+            .get("next_page_results")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(next.is_some());
+        if !more || next.is_none() || next == cursor {
+            break;
+        }
+        cursor = next;
+    }
+    Ok(json!({ "columns": columns, "labels": labels, "issues": issues }))
+}
+
+async fn remote_linear(config: &Value) -> Result<Value, String> {
+    let token =
+        str_field(config, &["apiToken", "api_token", "token"]).ok_or("apiToken is required")?;
+    let team_id = str_field(config, &["teamId", "team_id"]).ok_or("teamId is required")?;
+    let project_filter = str_field(config, &["projectFilter", "project_filter"]).unwrap_or("none");
+    let project_id = str_field(config, &["projectId", "project_id"]);
+    let url = "https://api.linear.app/graphql";
+    let auth = [("authorization", token)];
+    let states_body = json!({
+        "query": "query TeamStates($teamId: String!) { team(id: $teamId) { states(first: 100) { nodes { id name type } } labels(first: 100) { nodes { id name } } } }",
+        "variables": { "teamId": team_id }
+    })
+    .to_string();
+    let states_resp = http_json(url, Method::Post, &auth, Some(states_body)).await?;
+    if let Some(errors) = states_resp.get("errors") {
+        return Err(format!("Linear GraphQL error: {errors}"));
+    }
+    let team = states_resp
+        .get("data")
+        .and_then(|d| d.get("team"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let state_rows = team
+        .get("states")
+        .and_then(|s| s.get("nodes"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut columns: Vec<Value> = Vec::new();
+    let mut state_to_column: std::collections::HashMap<String, (i64, String)> =
+        std::collections::HashMap::new();
+    for (index, state) in state_rows.iter().enumerate() {
+        let name = str_field(state, &["name"]).unwrap_or("Unnamed");
+        let state_type = linear_state_type(str_field(state, &["type"]).unwrap_or("unstarted"));
+        let id = index as i64;
+        columns.push(
+            json!({ "id": id, "name": name, "stateType": state_type, "position": index as f64 }),
+        );
+        if let Some(sid) = str_field(state, &["id"]) {
+            state_to_column.insert(sid.to_string(), (id, name.to_string()));
+        }
+    }
+    let label_rows = team
+        .get("labels")
+        .and_then(|s| s.get("nodes"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut labels: Vec<Value> = Vec::new();
+    let mut label_names: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for label in &label_rows {
+        if let Some(name) = str_field(label, &["name"]) {
+            labels.push(json!({ "name": name }));
+            if let Some(id) = str_field(label, &["id"]) {
+                label_names.insert(id.to_string(), name.to_string());
+            }
+        }
+    }
+    let mut filter = json!({ "team": { "id": { "eq": team_id } } });
+    if project_filter == "project" {
+        if let Some(pid) = project_id {
+            filter["project"] = json!({ "id": { "eq": pid } });
+        }
+    } else {
+        filter["project"] = json!({ "null": true });
+    }
+    let mut issues: Vec<Value> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..10 {
+        let body = json!({
+            "query": "query Issues($filter: IssueFilter!, $after: String) { issues(first: 100, after: $after, filter: $filter) { nodes { id title description priority trashed state { id name type } labels { nodes { id name } } } pageInfo { hasNextPage endCursor } } }",
+            "variables": { "filter": filter, "after": cursor }
+        })
+        .to_string();
+        let resp = http_json(url, Method::Post, &auth, Some(body)).await?;
+        if let Some(errors) = resp.get("errors") {
+            return Err(format!("Linear GraphQL error: {errors}"));
+        }
+        let connection = resp
+            .get("data")
+            .and_then(|d| d.get("issues"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let nodes = connection
+            .get("nodes")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for node in &nodes {
+            if node
+                .get("trashed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let title = str_field(node, &["title"]).unwrap_or("");
+            if title.is_empty() {
+                continue;
+            }
+            let priority = match node.get("priority").and_then(|v| v.as_i64()).unwrap_or(0) {
+                1 => "urgent",
+                2 => "high",
+                3 => "medium",
+                4 => "low",
+                _ => "none",
+            };
+            let state = node.get("state").cloned().unwrap_or_else(|| json!({}));
+            let column = str_field(&state, &["id"])
+                .and_then(|id| state_to_column.get(id))
+                .cloned();
+            let issue_labels: Vec<String> = node
+                .get("labels")
+                .and_then(|l| l.get("nodes"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|l| str_field(l, &["name"]).map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            issues.push(json!({
+                "title": title,
+                "description": str_field(node, &["description"]).unwrap_or(""),
+                "priority": priority,
+                "columnName": column.as_ref().map(|c| c.1.clone()),
+                "columnId": column.as_ref().map(|c| c.0),
+                "labels": issue_labels,
+            }));
+        }
+        let info = connection
+            .get("pageInfo")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let more = info
+            .get("hasNextPage")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let next = info
+            .get("endCursor")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        if !more || next.is_none() || next == cursor {
+            break;
+        }
+        cursor = next;
+    }
+    Ok(json!({ "columns": columns, "labels": labels, "issues": issues }))
+}
+
+async fn remote_trello(config: &Value) -> Result<Value, String> {
+    let key = str_field(config, &["apiKey", "api_key"]).ok_or("apiKey is required")?;
+    let token =
+        str_field(config, &["apiToken", "api_token", "token"]).ok_or("apiToken is required")?;
+    let board = str_field(config, &["boardId", "board_id"]).ok_or("boardId is required")?;
+    let archived = str_field(config, &["archivedCards", "archived_cards"]).unwrap_or("skip");
+    let base = "https://api.trello.com/1";
+    let query = format!("key={key}&token={token}");
+    let lists = http_json(
+        &format!("{base}/boards/{board}/lists?{query}&fields=name,closed,pos"),
+        Method::Get,
+        &[],
+        None,
+    )
+    .await?;
+    let list_rows = lists.as_array().cloned().unwrap_or_default();
+    let mut columns: Vec<Value> = Vec::new();
+    let mut list_to_column: std::collections::HashMap<String, (i64, String, bool)> =
+        std::collections::HashMap::new();
+    for (index, list) in list_rows.iter().enumerate() {
+        let name = str_field(list, &["name"]).unwrap_or("Unnamed");
+        let closed = list
+            .get("closed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let state_type = trello_state_type(name);
+        let id = index as i64;
+        columns.push(
+            json!({ "id": id, "name": name, "stateType": state_type, "position": index as f64 }),
+        );
+        if let Some(lid) = str_field(list, &["id"]) {
+            list_to_column.insert(lid.to_string(), (id, name.to_string(), closed));
+        }
+    }
+    let labels_val = http_json(
+        &format!("{base}/boards/{board}/labels?{query}&fields=name"),
+        Method::Get,
+        &[],
+        None,
+    )
+    .await?;
+    let label_rows = labels_val.as_array().cloned().unwrap_or_default();
+    let mut labels: Vec<Value> = Vec::new();
+    let mut label_names: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for label in &label_rows {
+        if let Some(name) = str_field(label, &["name"]) {
+            labels.push(json!({ "name": name }));
+            if let Some(id) = str_field(label, &["id"]) {
+                label_names.insert(id.to_string(), name.to_string());
+            }
+        }
+    }
+    let cards = http_json(
+        &format!("{base}/boards/{board}/cards?{query}&fields=name,desc,closed,idList,idLabels,pos"),
+        Method::Get,
+        &[],
+        None,
+    )
+    .await?;
+    let card_rows = cards.as_array().cloned().unwrap_or_default();
+    let mut issues: Vec<Value> = Vec::new();
+    for card in &card_rows {
+        let title = str_field(card, &["name"]).unwrap_or("");
+        if title.is_empty() {
+            continue;
+        }
+        let closed = card
+            .get("closed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let list_id = str_field(card, &["idList"]).unwrap_or("");
+        let list = list_to_column.get(list_id);
+        let list_closed = list.map(|l| l.2).unwrap_or(false);
+        let is_archived = closed || list_closed;
+        if is_archived && archived != "archive" {
+            continue;
+        }
+        let issue_labels: Vec<String> = card
+            .get("idLabels")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|l| l.as_str().and_then(|id| label_names.get(id).cloned()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        issues.push(json!({
+            "title": title,
+            "description": str_field(card, &["desc"]).unwrap_or(""),
+            "priority": "none",
+            "columnName": list.map(|l| l.1.clone()),
+            "columnId": list.map(|l| l.0),
+            "labels": issue_labels,
+            "archived": is_archived,
+        }));
+    }
+    Ok(json!({ "columns": columns, "labels": labels, "issues": issues }))
+}
+
+async fn build_remote_payload(config: &Value, source: &str) -> Result<Value, String> {
+    match source {
+        "plane" => remote_plane(config).await,
+        "linear" => remote_linear(config).await,
+        "trello" => remote_trello(config).await,
+        other => Err(format!("Import source \"{other}\" has no issues")),
+    }
+}
+
+async fn import_job(env: &Env, job: &ImportJobRow) -> Result<i64, String> {
+    let config: Value =
+        serde_json::from_str(&job.config).map_err(|e| format!("Invalid job config: {e}"))?;
+    let base_payload = config
+        .get("data")
+        .or_else(|| config.get("payload"))
+        .unwrap_or(&config);
+    let remote_payload;
+    let payload = if base_payload
+        .get("issues")
+        .and_then(|v| v.as_array())
+        .is_some()
+    {
+        base_payload
+    } else {
+        remote_payload = build_remote_payload(&config, &job.source).await?;
+        &remote_payload
+    };
+
+    #[derive(Deserialize)]
+    struct ColumnRow {
+        id: i64,
+        name: String,
+        state_type: String,
+    }
+    let columns: Vec<ColumnRow> = all(
+        env,
+        "SELECT id, name, state_type FROM \"column\" WHERE project_id = ? ORDER BY position, id",
+        &[job.project_id.into()],
+    )
+    .await
+    .map_err(|e| e.message)?;
+    let default_column = columns
+        .first()
+        .map(|c| c.id)
+        .ok_or("Project has no columns")?;
+    let mut column_map: std::collections::HashMap<i64, i64> =
+        columns.iter().map(|c| (c.id, c.id)).collect();
+    let mut column_by_name: std::collections::HashMap<String, i64> = columns
+        .iter()
+        .map(|c| (c.name.to_lowercase(), c.id))
+        .collect();
+
+    if let Some(list) = payload.get("columns").and_then(|v| v.as_array()) {
+        for item in list {
+            let Some(name) = str_field(item, &["name"]) else {
+                continue;
+            };
+            let state_type = str_field(item, &["stateType", "state_type"]).unwrap_or("unstarted");
+            let position = item.get("position").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let new_id = ensure_column(env, job.project_id, name, state_type, position)
+                .await
+                .map_err(|e| e.message)?;
+            if let Some(old_id) = item.get("id").and_then(|v| v.as_i64()) {
+                column_map.insert(old_id, new_id);
+            }
+            column_by_name.insert(name.to_lowercase(), new_id);
+        }
+    }
+
+    if let Some(list) = payload.get("issueTypes").and_then(|v| v.as_array()) {
+        for item in list {
+            if let Some(name) = str_field(item, &["name"]) {
+                let _ = ensure_named(env, "issue_type", job.project_id, name).await;
+            }
+        }
+    }
+    let mut label_by_name: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
+    if let Some(list) = payload.get("labels").and_then(|v| v.as_array()) {
+        for item in list {
+            if let Some(name) = str_field(item, &["name"]) {
+                if let Ok(id) = ensure_named(env, "label", job.project_id, name).await {
+                    label_by_name.insert(name.to_lowercase(), id);
+                }
+            }
+        }
+    }
+
+    let issues = payload
+        .get("issues")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut processed = 0i64;
+    for issue in &issues {
+        let Some(title) = str_field(issue, &["title"]) else {
+            continue;
+        };
+        let description = str_field(issue, &["description"]).unwrap_or("");
+        let priority = match str_field(issue, &["priority"]) {
+            Some(p @ ("none" | "low" | "medium" | "high" | "urgent")) => Some(p.to_string()),
+            _ => None,
+        };
+        let column_id = issue
+            .get("columnId")
+            .and_then(|v| v.as_i64())
+            .and_then(|id| column_map.get(&id).copied())
+            .or_else(|| {
+                str_field(issue, &["columnName", "column", "status"])
+                    .and_then(|n| column_by_name.get(&n.to_lowercase()).copied())
+            })
+            .unwrap_or(default_column);
+
+        #[derive(Deserialize)]
+        struct SeqRow {
+            seq: i64,
+        }
+        let seq = first::<SeqRow>(
+            env,
+            "UPDATE project SET next_sequence = next_sequence + 1 WHERE id = ? RETURNING next_sequence - 1 AS seq",
+            &[job.project_id.into()],
+        )
+        .await
+        .map_err(|e| e.message)?
+        .map(|r| r.seq)
+        .ok_or("Project not found")?;
+
+        let issue_id = insert(
+            env,
+            "INSERT INTO issue (project_id, sequence_number, column_id, title, description, priority) VALUES (?, ?, ?, ?, ?, ?)",
+            &[
+                job.project_id.into(),
+                seq.into(),
+                column_id.into(),
+                title.to_string().into(),
+                description.to_string().into(),
+                priority.into(),
+            ],
+        )
+        .await
+        .map_err(|e| e.message)?;
+
+        if issue
+            .get("archived")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            let _ = run(
+                env,
+                "UPDATE issue SET archived_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+                &[issue_id.into()],
+            )
+            .await;
+        }
+        if let Some(labels) = issue.get("labels").and_then(|v| v.as_array()) {
+            for label in labels {
+                if let Some(name) = label.as_str() {
+                    if let Some(label_id) = label_by_name.get(&name.to_lowercase()) {
+                        let _ = run(
+                            env,
+                            "INSERT OR IGNORE INTO issue_label (issue_id, label_id) VALUES (?, ?)",
+                            &[issue_id.into(), (*label_id).into()],
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+        processed += 1;
+    }
+    Ok(processed)
+}
+
+// ---------- Agent execution (OpenAI-compatible chat completions) ----------
+
+async fn llm_complete(env: &Env, model: &str, messages: &Value) -> Result<String, String> {
+    let api_key = var(env, "AI_API_KEY").unwrap_or_default();
+    if api_key.trim().is_empty() {
+        return Err("AI_API_KEY is not configured".into());
+    }
+    let base = var(env, "AI_API_BASE")
+        .unwrap_or_else(|| "https://api.openai.com/v1".into())
+        .trim_end_matches('/')
+        .to_string();
+    let url = format!("{base}/chat/completions");
+    let body = json!({
+        "model": model,
+        "messages": messages,
+    })
+    .to_string();
+    let mut headers = Headers::new();
+    let _ = headers.set("content-type", "application/json");
+    let _ = headers.set("authorization", &format!("Bearer {}", api_key.trim()));
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_headers(headers)
+        .with_body(Some(JsValue::from_str(&body)));
+    let request = Request::new_with_init(&url, &init).map_err(|e| e.to_string())?;
+    let mut resp = Fetch::Request(request)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status_code();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "Model HTTP {status}: {}",
+            text.chars().take(300).collect::<String>()
+        ));
+    }
+    let value: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    value
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .map(String::from)
+        .ok_or_else(|| "Model response had no content".to_string())
+}
+
+#[derive(Deserialize)]
+struct ChatJobRow {
+    id: i64,
+    agent_id: i64,
+    project_id: Option<i64>,
+    content: String,
+    name: String,
+    instructions: String,
+    model: String,
+}
+
+#[derive(Deserialize)]
+struct HistoryRow {
+    role: String,
+    content: String,
+}
+
+async fn process_agent_chats(env: &Env) -> Result<(), crate::error::ApiError> {
+    if var(env, "AI_API_KEY")
+        .map(|k| k.trim().is_empty())
+        .unwrap_or(true)
+    {
+        return Ok(());
+    }
+    let jobs: Vec<ChatJobRow> = all(
+        env,
+        "SELECT m.id, m.agent_id, m.project_id, m.content, a.name, a.instructions, a.model FROM agent_chat_message m JOIN agent a ON a.id = m.agent_id JOIN project p ON p.id = m.project_id WHERE m.status = 'queued' AND m.role IN ('user', 'system') AND a.enabled = 1 AND p.archived_at IS NULL ORDER BY m.id LIMIT 5",
+        &[],
+    )
+    .await?;
+    for job in jobs {
+        run(
+            env,
+            "UPDATE agent_chat_message SET status = 'running' WHERE id = ?",
+            &[job.id.into()],
+        )
+        .await?;
+        let history: Vec<HistoryRow> = all(
+            env,
+            "SELECT role, content FROM agent_chat_message WHERE agent_id = ? AND COALESCE(project_id, -1) = ? AND id < ? AND status IN ('done', 'failed') AND role IN ('user', 'assistant') ORDER BY id DESC LIMIT 20",
+            &[
+                job.agent_id.into(),
+                job.project_id.unwrap_or(-1).into(),
+                job.id.into(),
+            ],
+        )
+        .await?;
+        let mut messages: Vec<Value> = Vec::new();
+        let system = format!(
+            "You are {}, an AI agent in the It's a Plan project tracker. Answer concisely and accurately in Markdown.\n\n{}",
+            job.name,
+            job.instructions
+        );
+        messages.push(json!({ "role": "system", "content": system }));
+        for item in history.into_iter().rev() {
+            messages.push(json!({ "role": item.role, "content": item.content }));
+        }
+        messages.push(json!({ "role": "user", "content": job.content }));
+        let model = if job.model.trim().is_empty() {
+            var(env, "AI_MODEL").unwrap_or_else(|| "gpt-4o-mini".into())
+        } else {
+            job.model.clone()
+        };
+        match llm_complete(env, &model, &json!(messages)).await {
+            Ok(reply) => {
+                let assistant_id = insert(
+                    env,
+                    "INSERT INTO agent_chat_message (agent_id, project_id, role, content, status, reply_to_id) VALUES (?, ?, 'assistant', ?, 'done', ?)",
+                    &[
+                        job.agent_id.into(),
+                        job.project_id.into(),
+                        reply.clone().into(),
+                        job.id.into(),
+                    ],
+                )
+                .await?;
+                run(
+                    env,
+                    "UPDATE agent_chat_message SET status = 'done' WHERE id = ?",
+                    &[job.id.into()],
+                )
+                .await?;
+                let _ = insert(
+                    env,
+                    "INSERT INTO agent_chat_event (message_id, kind, data) VALUES (?, 'result', ?)",
+                    &[
+                        job.id.into(),
+                        json!({ "messageId": assistant_id, "content": reply })
+                            .to_string()
+                            .into(),
+                    ],
+                )
+                .await;
+            }
+            Err(error) => {
+                run(
+                    env,
+                    "UPDATE agent_chat_message SET status = 'failed' WHERE id = ?",
+                    &[job.id.into()],
+                )
+                .await?;
+                let _ = insert(
+                    env,
+                    "INSERT INTO agent_chat_event (message_id, kind, data) VALUES (?, 'error', ?)",
+                    &[job.id.into(), json!({ "error": error }).to_string().into()],
+                )
+                .await;
+            }
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,33 @@
+name = "itsaplan"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+[build]
+command = "worker-build --release"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "itsaplan"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "itsaplan-attachments"
+
+[triggers]
+# Runs background jobs every minute: expired session and share cleanup, auto-archive,
+# cycle rollover, due agent schedules, pending import jobs and queued agent chats.
+crons = ["* * * * *"]
+
+[vars]
+# Comma-separated list of web origins that may send cookie-authenticated requests.
+# The worker's own origin is always accepted.
+ALLOWED_ORIGINS = "http://localhost:8787"
+# Bearer token for SCIM 2.0 provisioning under /scim/v2. Set a real secret on deploy.
+SCIM_TOKEN = "change-me"
+# Optional OpenAI-compatible model endpoint for queued agent chats.
+# Put AI_API_KEY as a secret: bunx wrangler secret put AI_API_KEY
+# AI_API_BASE = "https://api.openai.com/v1"
+# AI_MODEL = "gpt-4o-mini"

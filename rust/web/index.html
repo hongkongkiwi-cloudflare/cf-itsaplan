@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>It's a Plan — Cloudflare Workers</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div id="toast" class="toast hidden"></div>
+
+    <section id="auth-view" class="auth hidden">
+      <div class="auth-card">
+        <div class="brand-row">
+          <span class="logo">◆</span>
+          <div>
+            <h1>It's a Plan</h1>
+            <p class="muted">Self-hosted issue tracker on Cloudflare Workers</p>
+          </div>
+        </div>
+        <div class="tabs">
+          <button id="tab-signin" class="tab active" type="button">Sign in</button>
+          <button id="tab-signup" class="tab" type="button">Create account</button>
+        </div>
+        <form id="signin-form" class="stack">
+          <label>Email or username <input name="email" autocomplete="username" required /></label>
+          <label>Password <input name="password" type="password" autocomplete="current-password" required /></label>
+          <button class="primary" type="submit">Sign in</button>
+        </form>
+        <form id="signup-form" class="stack hidden">
+          <label>Name <input name="name" autocomplete="name" required maxlength="120" /></label>
+          <label>Email <input name="email" type="email" autocomplete="email" required /></label>
+          <label>Password (8+ characters) <input name="password" type="password" autocomplete="new-password" minlength="8" required /></label>
+          <button class="primary" type="submit">Create account</button>
+        </form>
+        <p id="auth-error" class="error hidden"></p>
+      </div>
+    </section>
+
+    <section id="app-view" class="hidden">
+      <aside class="sidebar">
+        <div class="sidebar-head">
+          <span class="logo">◆</span>
+          <strong>It's a Plan</strong>
+        </div>
+        <div class="sidebar-section">
+          <div class="section-title">Projects</div>
+          <div id="project-list" class="project-list"></div>
+        </div>
+        <div class="sidebar-section">
+          <div class="section-title">New project</div>
+          <form id="project-form" class="stack compact">
+            <select name="teamId" id="team-select" required></select>
+            <input name="name" placeholder="Project name" required maxlength="120" />
+            <input name="key" placeholder="KEY" required maxlength="10" pattern="[A-Za-z0-9]{2,10}" />
+            <button type="submit">Create project</button>
+          </form>
+        </div>
+        <div class="sidebar-foot">
+          <span id="user-label" class="muted"></span>
+          <button id="signout-btn" type="button">Sign out</button>
+        </div>
+      </aside>
+
+      <main class="main">
+        <header class="topbar">
+          <div>
+            <h2 id="project-title">Select a project</h2>
+            <span id="project-key" class="muted"></span>
+          </div>
+          <nav class="tabs" id="main-tabs">
+            <button class="tab active" data-tab="board" type="button">Board</button>
+            <button class="tab" data-tab="documents" type="button">Documents</button>
+            <button class="tab" data-tab="notes" type="button">Notes</button>
+            <button class="tab" data-tab="analytics" type="button">Analytics</button>
+            <button class="tab" data-tab="notifications" type="button">Notifications</button>
+            <button class="tab" data-tab="settings" type="button">Settings</button>
+          </nav>
+          <button id="refresh-btn" type="button">Refresh</button>
+        </header>
+        <div id="board" class="board">
+          <p class="muted empty">Create a project or pick one in the sidebar.</p>
+        </div>
+        <div id="panel" class="panel hidden"></div>
+      </main>
+
+      <aside id="drawer" class="drawer hidden">
+        <div class="drawer-head">
+          <span id="drawer-id" class="issue-id"></span>
+          <button id="drawer-close" type="button">Close</button>
+        </div>
+        <div id="drawer-body" class="drawer-body"></div>
+      </aside>
+    </section>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,788 @@
+use std::collections::HashMap;
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+use worker::Env;
+
+use crate::access::{accessible_projects, resolve_project_key};
+use crate::auth::AuthUser;
+use crate::error::ApiError;
+use crate::handlers::{issues, UserLookupRow};
+use crate::util::{
+    all, changes, first, insert, parse_json, require_optional_text, require_text, run, ApiResponse,
+};
+use crate::HttpReq;
+
+fn body_json(req: &HttpReq) -> Result<Value, ApiError> {
+    parse_json::<Value>(&req.body)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AgentAuthRow {
+    pub id: i64,
+    pub team_id: i64,
+    pub name: String,
+    pub description: String,
+    pub provider: String,
+    pub model: String,
+    pub instructions: String,
+    pub enabled: i64,
+}
+
+fn bearer(req: &HttpReq) -> Option<String> {
+    if let Some(key) = req.header("x-agent-key") {
+        return Some(key.trim().to_string());
+    }
+    req.header("authorization")
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        })
+        .map(|s| s.trim().to_string())
+}
+
+pub async fn require_agent(env: &Env, req: &HttpReq) -> Result<AgentAuthRow, ApiError> {
+    let token = bearer(req).ok_or_else(ApiError::unauthorized)?;
+    let hash = crate::auth::sha256_hex(token.as_bytes());
+    let agent: Option<AgentAuthRow> = first(
+        env,
+        "SELECT id, team_id, name, description, provider, model, instructions, enabled FROM agent WHERE api_key_hash = ?",
+        &[hash.into()],
+    )
+    .await?;
+    let agent = agent.ok_or_else(ApiError::unauthorized)?;
+    if agent.enabled == 0 {
+        return Err(ApiError::forbidden("The agent is disabled"));
+    }
+    Ok(agent)
+}
+
+pub async fn agent_claim(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
+    let agent = require_agent(env, req).await?;
+    #[derive(Deserialize)]
+    struct MsgRow {
+        id: i64,
+        project_id: Option<i64>,
+        user_id: Option<String>,
+        content: String,
+        created_at: String,
+    }
+    let msg: Option<MsgRow> = first(
+        env,
+        "SELECT id, project_id, user_id, content, created_at FROM agent_chat_message WHERE agent_id = ? AND role = 'user' AND status = 'queued' ORDER BY id LIMIT 1",
+        &[agent.id.into()],
+    )
+    .await?;
+    let msg = match msg {
+        Some(m) => m,
+        None => return Ok(ApiResponse::no_content()),
+    };
+    run(
+        env,
+        "UPDATE agent_chat_message SET status = 'running' WHERE id = ?",
+        &[msg.id.into()],
+    )
+    .await?;
+    #[derive(Deserialize)]
+    struct ProjRow {
+        key: String,
+        name: String,
+        description: String,
+    }
+    let project = match msg.project_id {
+        Some(pid) => {
+            #[derive(Deserialize)]
+            struct Row {
+                id: i64,
+                key: String,
+                name: String,
+                description: String,
+            }
+            let _ = pid;
+            None::<ProjRow>
+        }
+        None => None,
+    };
+    let _ = project;
+    let project_info: Option<Value> = match msg.project_id {
+        Some(pid) => {
+            #[derive(Deserialize)]
+            struct Row {
+                id: i64,
+                key: String,
+                name: String,
+                description: String,
+            }
+            let row: Option<Row> = first(
+                env,
+                "SELECT id, key, name, description FROM project WHERE id = ?",
+                &[pid.into()],
+            )
+            .await?;
+            row.map(|r| json!({ "id": r.id, "key": r.key, "name": r.name, "description": r.description }))
+        }
+        None => None,
+    };
+    Ok(ApiResponse::ok(json!({
+        "message": {
+            "id": msg.id,
+            "projectId": msg.project_id,
+            "userId": msg.user_id,
+            "content": msg.content,
+            "createdAt": msg.created_at,
+        },
+        "agent": {
+            "id": agent.id,
+            "name": agent.name,
+            "description": agent.description,
+            "provider": agent.provider,
+            "model": agent.model,
+            "instructions": agent.instructions,
+        },
+        "project": project_info,
+    })))
+}
+
+async fn agent_message(
+    env: &Env,
+    agent_id: i64,
+    message_id: i64,
+) -> Result<Option<Value>, ApiError> {
+    #[derive(Deserialize)]
+    struct Row {
+        id: i64,
+        status: String,
+        content: String,
+    }
+    let row: Option<Row> = first(
+        env,
+        "SELECT id, status, content FROM agent_chat_message WHERE id = ? AND agent_id = ?",
+        &[message_id.into(), agent_id.into()],
+    )
+    .await?;
+    Ok(row.map(|r| json!({ "id": r.id, "status": r.status, "content": r.content })))
+}
+
+pub async fn agent_heartbeat(
+    env: &Env,
+    req: &HttpReq,
+    message_id: i64,
+) -> Result<ApiResponse, ApiError> {
+    let agent = require_agent(env, req).await?;
+    let result = run(
+        env,
+        "UPDATE agent_chat_message SET status = 'running' WHERE id = ? AND agent_id = ?",
+        &[message_id.into(), agent.id.into()],
+    )
+    .await?;
+    if changes(&result) == 0 {
+        return Err(ApiError::not_found("Chat message"));
+    }
+    Ok(ApiResponse::no_content())
+}
+
+pub async fn agent_event(
+    env: &Env,
+    req: &HttpReq,
+    message_id: i64,
+) -> Result<ApiResponse, ApiError> {
+    let agent = require_agent(env, req).await?;
+    if agent_message(env, agent.id, message_id).await?.is_none() {
+        return Err(ApiError::not_found("Chat message"));
+    }
+    let body = body_json(req)?;
+    let kind = body
+        .get("kind")
+        .or_else(|| body.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("event")
+        .to_string();
+    let data = body.get("data").cloned().unwrap_or(body).to_string();
+    let id = insert(
+        env,
+        "INSERT INTO agent_chat_event (message_id, kind, data) VALUES (?, ?, ?)",
+        &[message_id.into(), kind.into(), data.into()],
+    )
+    .await?;
+    Ok(ApiResponse::created(
+        json!({ "id": id, "messageId": message_id }),
+    ))
+}
+
+pub async fn agent_result(
+    env: &Env,
+    req: &HttpReq,
+    message_id: i64,
+) -> Result<ApiResponse, ApiError> {
+    let agent = require_agent(env, req).await?;
+    let msg = agent_message(env, agent.id, message_id).await?;
+    if msg.is_none() {
+        return Err(ApiError::not_found("Chat message"));
+    }
+    let body = body_json(req)?;
+    let content = require_optional_text(
+        "content",
+        &body
+            .get("content")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        50_000,
+    )?
+    .unwrap_or_default();
+    let failed = body
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map(|s| s == "failed" || s == "error")
+        .unwrap_or(false);
+    #[derive(Deserialize)]
+    struct Row {
+        project_id: Option<i64>,
+    }
+    let row: Option<Row> = first(
+        env,
+        "SELECT project_id FROM agent_chat_message WHERE id = ?",
+        &[message_id.into()],
+    )
+    .await?;
+    let project_id = row.and_then(|r| r.project_id);
+    let assistant_id = insert(
+        env,
+        "INSERT INTO agent_chat_message (agent_id, project_id, role, content, status, reply_to_id) VALUES (?, ?, 'assistant', ?, ?, ?)",
+        &[
+            agent.id.into(),
+            project_id.into(),
+            content.clone().into(),
+            if failed { "failed" } else { "done" }.into(),
+            message_id.into(),
+        ],
+    )
+    .await?;
+    run(
+        env,
+        "UPDATE agent_chat_message SET status = ? WHERE id = ?",
+        &[
+            if failed { "failed" } else { "done" }.into(),
+            message_id.into(),
+        ],
+    )
+    .await?;
+    Ok(ApiResponse::created(json!({
+        "id": assistant_id,
+        "replyToId": message_id,
+        "content": content,
+        "status": if failed { "failed" } else { "done" },
+    })))
+}
+
+pub async fn list_chat_events(
+    env: &Env,
+    user: &AuthUser,
+    project_key: &str,
+    agent_id: i64,
+    message_id: i64,
+) -> Result<ApiResponse, ApiError> {
+    let access = resolve_project_key(env, user, project_key).await?;
+    access.require("ai_agents", "read")?;
+    #[derive(Deserialize)]
+    struct MsgRow {
+        id: i64,
+        status: String,
+        content: String,
+        role: String,
+    }
+    let msg: Option<MsgRow> = first(
+        env,
+        "SELECT id, status, content, role FROM agent_chat_message WHERE id = ? AND agent_id = ? AND project_id = ?",
+        &[message_id.into(), agent_id.into(), access.project.id.into()],
+    )
+    .await?;
+    let msg = msg.ok_or_else(|| ApiError::not_found("Chat message"))?;
+    #[derive(Deserialize)]
+    struct Row {
+        id: i64,
+        kind: String,
+        data: String,
+        created_at: String,
+    }
+    let events: Vec<Row> = all(
+        env,
+        "SELECT id, kind, data, created_at FROM agent_chat_event WHERE message_id = ? ORDER BY id",
+        &[message_id.into()],
+    )
+    .await?;
+    Ok(ApiResponse::ok(json!({
+        "message": { "id": msg.id, "status": msg.status, "content": msg.content, "role": msg.role },
+        "events": events.into_iter().map(|e| json!({
+            "id": e.id, "kind": e.kind,
+            "data": serde_json::from_str::<Value>(&e.data).unwrap_or(Value::Null),
+            "createdAt": e.created_at,
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+// ---------- MCP (JSON-RPC over HTTP) ----------
+
+fn dummy_req(body: Value) -> HttpReq {
+    HttpReq {
+        method: "POST".into(),
+        path: String::new(),
+        segments: Vec::new(),
+        query: HashMap::new(),
+        headers: HashMap::new(),
+        body: body.to_string().into_bytes(),
+        origin: String::new(),
+        secure: true,
+    }
+}
+
+async fn mcp_tool(env: &Env, user: &AuthUser, name: &str, args: &Value) -> Result<Value, ApiError> {
+    match name {
+        "list_projects" => {
+            let projects = accessible_projects(env, user).await?;
+            Ok(json!(projects
+                .into_iter()
+                .map(|p| json!({
+                    "id": p.project.id,
+                    "key": p.project.key,
+                    "pathKey": p.path_key(),
+                    "name": p.project.name,
+                    "description": p.project.description,
+                    "teamId": p.project.team_id,
+                }))
+                .collect::<Vec<_>>()))
+        }
+        "list_issues" => {
+            let key = args
+                .get("projectKey")
+                .or_else(|| args.get("project"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ApiError::bad_request("projectKey is required"))?;
+            let access = resolve_project_key(env, user, key).await?;
+            let resp = issues::list_issues(env, &access, &dummy_req(json!({}))).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!([])))
+        }
+        "get_issue" => {
+            let id = args
+                .get("issueId")
+                .or_else(|| args.get("id"))
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| ApiError::bad_request("issueId is required"))?;
+            let resp = issues::get_issue(env, user, id).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!({})))
+        }
+        "create_issue" => {
+            let key = args
+                .get("projectKey")
+                .or_else(|| args.get("project"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ApiError::bad_request("projectKey is required"))?;
+            let access = resolve_project_key(env, user, key).await?;
+            let mut payload = args.clone();
+            if let Some(map) = payload.as_object_mut() {
+                map.remove("projectKey");
+                map.remove("project");
+            }
+            let resp = issues::create_issue(env, user, &access, &dummy_req(payload)).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!({})))
+        }
+        "update_issue" => {
+            let id = args
+                .get("issueId")
+                .or_else(|| args.get("id"))
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| ApiError::bad_request("issueId is required"))?;
+            let mut payload = args.clone();
+            if let Some(map) = payload.as_object_mut() {
+                map.remove("issueId");
+                map.remove("id");
+            }
+            let resp = issues::update_issue(env, user, id, &dummy_req(payload)).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!({})))
+        }
+        "add_comment" => {
+            let id = args
+                .get("issueId")
+                .or_else(|| args.get("id"))
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| ApiError::bad_request("issueId is required"))?;
+            let body = args.get("body").cloned().unwrap_or(Value::Null);
+            let resp =
+                issues::create_comment(env, user, id, &dummy_req(json!({ "body": body }))).await?;
+            Ok(serde_json::from_slice(&resp.body).unwrap_or(json!({})))
+        }
+        "list_documents" => {
+            let key = args
+                .get("projectKey")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ApiError::bad_request("projectKey is required"))?;
+            let access = resolve_project_key(env, user, key).await?;
+            access.require("documents", "read")?;
+            #[derive(Deserialize)]
+            struct Row {
+                id: i64,
+                title: String,
+                updated_at: String,
+            }
+            let rows: Vec<Row> = all(
+                env,
+                "SELECT id, title, updated_at FROM document WHERE project_id = ? AND archived_at IS NULL ORDER BY updated_at DESC",
+                &[access.project.id.into()],
+            )
+            .await?;
+            Ok(json!(rows
+                .into_iter()
+                .map(|r| json!({ "id": r.id, "title": r.title, "updatedAt": r.updated_at }))
+                .collect::<Vec<_>>()))
+        }
+        "mention_candidates" => {
+            let key = args
+                .get("projectKey")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| ApiError::bad_request("projectKey is required"))?;
+            let access = resolve_project_key(env, user, key).await?;
+            access.require("work_items", "read")?;
+            let rows: Vec<UserLookupRow> = all(
+                env,
+                "SELECT u.id, u.name, u.email, u.username, u.image FROM project_member pm JOIN \"user\" u ON u.id = pm.user_id WHERE pm.project_id = ? ORDER BY u.name",
+                &[access.project.id.into()],
+            )
+            .await?;
+            Ok(json!(rows
+                .into_iter()
+                .map(|u| json!({ "id": u.id, "name": u.name, "username": u.username }))
+                .collect::<Vec<_>>()))
+        }
+        _ => Err(ApiError::bad_request(format!("Unknown tool: {name}"))),
+    }
+}
+
+fn mcp_tools() -> Value {
+    json!([
+        {
+            "name": "list_projects",
+            "description": "List the projects the caller can access.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "list_issues",
+            "description": "List issues in a project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "projectKey": { "type": "string" },
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer" }
+                },
+                "required": ["projectKey"]
+            }
+        },
+        {
+            "name": "get_issue",
+            "description": "Get one issue by id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "issueId": { "type": "integer" } },
+                "required": ["issueId"]
+            }
+        },
+        {
+            "name": "create_issue",
+            "description": "Create an issue in a project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "projectKey": { "type": "string" },
+                    "title": { "type": "string" },
+                    "description": { "type": "string" },
+                    "priority": { "type": "string" },
+                    "columnId": { "type": "integer" },
+                    "assigneeUserId": { "type": "string" }
+                },
+                "required": ["projectKey", "title"]
+            }
+        },
+        {
+            "name": "update_issue",
+            "description": "Update an issue title, description, priority, column or assignee.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issueId": { "type": "integer" },
+                    "title": { "type": "string" },
+                    "description": { "type": "string" },
+                    "priority": { "type": "string" },
+                    "columnId": { "type": "integer" },
+                    "assigneeUserId": { "type": "string" }
+                },
+                "required": ["issueId"]
+            }
+        },
+        {
+            "name": "add_comment",
+            "description": "Add a comment to an issue.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "issueId": { "type": "integer" },
+                    "body": { "type": "string" }
+                },
+                "required": ["issueId", "body"]
+            }
+        },
+        {
+            "name": "list_documents",
+            "description": "List docs pages in a project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "projectKey": { "type": "string" } },
+                "required": ["projectKey"]
+            }
+        },
+        {
+            "name": "mention_candidates",
+            "description": "List project members who can be mentioned.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "projectKey": { "type": "string" } },
+                "required": ["projectKey"]
+            }
+        }
+    ])
+}
+
+pub async fn handle_mcp(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
+    let user = crate::auth::require_auth(env, req).await?;
+    let body = body_json(req)?;
+    let id = body.get("id").cloned().unwrap_or(Value::Null);
+    let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    if body.get("id").is_none() {
+        // Notification such as notifications/initialized: no response body.
+        return Ok(ApiResponse::no_content());
+    }
+    let result = match method {
+        "initialize" => json!({
+            "protocolVersion": body.get("params").and_then(|p| p.get("protocolVersion")).and_then(|v| v.as_str()).unwrap_or("2025-03-26"),
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "itsaplan", "version": "0.1.0" },
+        }),
+        "ping" => json!({}),
+        "tools/list" => json!({ "tools": mcp_tools() }),
+        "tools/call" => {
+            let params = body.get("params").cloned().unwrap_or(json!({}));
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            match mcp_tool(env, &user, name, &args).await {
+                Ok(value) => json!({
+                    "content": [{ "type": "text", "text": value.to_string() }],
+                    "isError": false,
+                }),
+                Err(err) => json!({
+                    "content": [{ "type": "text", "text": json!({ "error": err.message }).to_string() }],
+                    "isError": true,
+                }),
+            }
+        }
+        _ => {
+            return Ok(ApiResponse::json(
+                200,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": "Method not found" }
+                }),
+            ));
+        }
+    };
+    Ok(ApiResponse::json(
+        200,
+        &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+    ))
+}
+
+// ---------- Integrations ----------
+
+async fn require_integration_manager(
+    env: &Env,
+    user: &AuthUser,
+    team_id: i64,
+) -> Result<(), ApiError> {
+    let team = crate::access::team_by_id(env, team_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Team"))?;
+    if crate::access::workspace_role(env, user, team.workspace_id)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let role = crate::access::team_role(env, user, team_id).await?;
+    if matches!(role.as_deref(), Some("owner") | Some("manager")) {
+        return Ok(());
+    }
+    Err(ApiError::forbidden(
+        "You do not have permission to manage integrations on this team",
+    ))
+}
+
+fn redact_config(raw: &str) -> Value {
+    let value: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| {
+                    let lower = k.to_lowercase();
+                    if lower.contains("key")
+                        || lower.contains("secret")
+                        || lower.contains("token")
+                        || lower.contains("password")
+                    {
+                        (k, json!("***"))
+                    } else {
+                        (k, v)
+                    }
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+pub async fn list_integrations(
+    env: &Env,
+    user: &AuthUser,
+    team_id: i64,
+) -> Result<ApiResponse, ApiError> {
+    let team = crate::access::team_by_id(env, team_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Team"))?;
+    let ws = crate::access::workspace_role(env, user, team.workspace_id).await?;
+    let role = crate::access::team_role(env, user, team_id).await?;
+    if ws.is_none() && role.is_none() {
+        return Err(ApiError::forbidden("You do not have access to this team"));
+    }
+    #[derive(Deserialize)]
+    struct Row {
+        id: i64,
+        provider: String,
+        name: String,
+        config: String,
+        created_at: String,
+    }
+    let rows: Vec<Row> = all(
+        env,
+        "SELECT id, provider, name, config, created_at FROM integration WHERE team_id = ? ORDER BY id",
+        &[team_id.into()],
+    )
+    .await?;
+    Ok(ApiResponse::ok(
+        rows.into_iter()
+            .map(|r| {
+                json!({
+                    "id": r.id, "teamId": team_id, "provider": r.provider, "name": r.name,
+                    "config": redact_config(&r.config), "createdAt": r.created_at,
+                })
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
+pub async fn create_integration(
+    env: &Env,
+    user: &AuthUser,
+    team_id: i64,
+    req: &HttpReq,
+) -> Result<ApiResponse, ApiError> {
+    require_integration_manager(env, user, team_id).await?;
+    let body = body_json(req)?;
+    let provider = require_text(
+        "provider",
+        &body
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default(),
+        1,
+        60,
+    )?;
+    let name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&provider)
+        .to_string();
+    let config = body
+        .get("config")
+        .or_else(|| body.get("credentials"))
+        .cloned()
+        .unwrap_or(json!({}))
+        .to_string();
+    let id = insert(
+        env,
+        "INSERT INTO integration (team_id, provider, name, config) VALUES (?, ?, ?, ?)",
+        &[
+            team_id.into(),
+            provider.clone().into(),
+            name.clone().into(),
+            config.into(),
+        ],
+    )
+    .await?;
+    Ok(ApiResponse::created(
+        json!({ "id": id, "teamId": team_id, "provider": provider, "name": name }),
+    ))
+}
+
+pub async fn update_integration(
+    env: &Env,
+    user: &AuthUser,
+    team_id: i64,
+    id: i64,
+    req: &HttpReq,
+) -> Result<ApiResponse, ApiError> {
+    require_integration_manager(env, user, team_id).await?;
+    let body = body_json(req)?;
+    if let Some(name) = body.get("name").and_then(|v| v.as_str()) {
+        run(
+            env,
+            "UPDATE integration SET name = ? WHERE id = ? AND team_id = ?",
+            &[name.into(), id.into(), team_id.into()],
+        )
+        .await?;
+    }
+    if let Some(config) = body.get("config").or_else(|| body.get("credentials")) {
+        run(
+            env,
+            "UPDATE integration SET config = ? WHERE id = ? AND team_id = ?",
+            &[config.to_string().into(), id.into(), team_id.into()],
+        )
+        .await?;
+    }
+    Ok(ApiResponse::ok(json!({ "id": id, "teamId": team_id })))
+}
+
+pub async fn delete_integration(
+    env: &Env,
+    user: &AuthUser,
+    team_id: i64,
+    id: i64,
+) -> Result<ApiResponse, ApiError> {
+    require_integration_manager(env, user, team_id).await?;
+    let result = run(
+        env,
+        "DELETE FROM integration WHERE id = ? AND team_id = ?",
+        &[id.into(), team_id.into()],
+    )
+    .await?;
+    if changes(&result) == 0 {
+        return Err(ApiError::not_found("Integration"));
+    }
+    Ok(ApiResponse::no_content())
+}
+
+pub fn integrations_catalog() -> Value {
+    json!([
+        { "provider": "openai", "name": "OpenAI", "kind": "llm" },
+        { "provider": "anthropic", "name": "Anthropic", "kind": "llm" },
+        { "provider": "google", "name": "Google Gemini", "kind": "llm" },
+        { "provider": "openrouter", "name": "OpenRouter", "kind": "llm" },
+        { "provider": "github", "name": "GitHub", "kind": "git" },
+    ])
+}

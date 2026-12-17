@@ -1,0 +1,23 @@
+[package]
+name = "itsaplan-workers"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Cloudflare Workers-native Rust implementation of It's a Plan"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+worker = { version = "0.9", features = ["d1"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+hex = "0.4"
+getrandom = { version = "0.2", features = ["js"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
