@@ -1,296 +1,221 @@
-<div align="center">
+# It's a Plan — Cloudflare Workers (Rust)
 
-<img src="assets/banner.png" alt="It's a Plan — open-source project management and issue tracking where people and AI agents ship together" width="100%" />
+A self-hosted project tracker that runs entirely on Cloudflare Workers. One
+Rust Worker serves the HTTP API, the embedded single-page web UI and the cron
+jobs. Storage uses Cloudflare D1 (SQLite) and R2 for attachments.
 
-# The open-source Linear alternative<br>where AI agents take issues like teammates
+## Stack
 
-Use it as a regular issue tracker from day one. When you are ready, give an agent an issue the
-way you give it to a colleague, and review the result yourself or let another agent check it.
-Put agents on a schedule, or build a workflow that passes an issue from agent to agent.
-Self-hosted on your own server, or hosted for you in It's a Plan Cloud.
+- Rust (`worker` crate) compiled to `wasm32-unknown-unknown`
+- D1 for relational data, with migrations in `migrations/`
+- R2 for issue attachments and avatars
+- Embedded single-page UI in `web/`, served by the Worker
+- Cron Trigger every minute for background jobs
 
-<a href="https://trendshift.io/repositories/95056?utm_source=repository-badge&utm_medium=badge&utm_campaign=badge-repository-95056" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/95056" alt="#8 Repository of the Day on GitHub Trending" width="250" height="55"/></a>
-<a href="https://trendshift.io/repositories/95056?utm_source=trendshift-badge&utm_medium=badge&utm_campaign=badge-trendshift-95056" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/95056/daily?language=TypeScript" alt="#13 TypeScript Repository of the Day on Trendshift" width="250" height="55"/></a>
+## Quick start
 
-[Leave a review on Product Hunt](https://www.producthunt.com/products/it-s-a-plan/reviews) ·
-[Follow updates on Threads](https://www.threads.com/@itsaplandev)
-
-<a href="https://itsaplan.dev/cloud"><img src="assets/cloud-button.svg" alt="Try Cloud for $0" height="40" /></a>
-<a href="https://railway.com/deploy/its-a-plan?referralCode=lQ5O6i&utm_medium=integration&utm_source=button&utm_campaign=itsaplan"><img src="https://railway.com/button.svg" alt="Deploy on Railway" height="40" /></a>
-<a href="docs/coolify.md"><img src="assets/coolify-button.svg" alt="Deploy on Coolify" height="40" /></a>
-<a href="docs/self-hosting.md"><img src="assets/docker-button.svg" alt="Self-host with Docker" height="40" /></a>
-<a href="https://itsaplan.dev/pro"><img src="assets/pro-button.svg" alt="Deploy Pro version" height="40" /></a>
-
-<img src="assets/screenshots/tour.gif" alt="Board, timeline, initiatives, cycles, docs, notes, dashboards, AI agents, schedules, and workflows" width="100%" />
-
-**Trusted by**
-
-<a href="https://originmeals.sa/"><img src="assets/teams/origin-meals.png" alt="ORIGIN MEALS" height="40" /></a>
-<a href="https://locomotive.agency/"><img src="assets/teams/locomotive.svg" alt="LOCOMOTIVE Agency" height="40" /></a>
-<a href="https://www.lawaken.com/"><img src="assets/teams/lawaken.png" alt="Lawaken" height="40" /></a>
-<a href="https://gambitnash.co.uk/"><img src="assets/teams/gambit-nash.svg" alt="Gambit Nash" height="40" /></a>
-<a href="https://www.rsys.com.br/site/"><img src="assets/teams/rsys.png" alt="Ribeirão System" height="40" /></a>
-<a href="https://phutungotoquangvu.com/"><img src="assets/teams/quang-vu.png" alt="Phụ Tùng Ô Tô Quang Vũ" height="40" /></a>
-
-[All teams](ADOPTERS.md) · [Add your team →](https://itsaplan.dev/account/showcase)
-
-</div>
-
-## Why It's a Plan
-
-An open source issue tracker, on your own server or in our cloud. Use it in one of three ways:
-
-- **Tracker.** The boards, timelines and docs your team already uses, on your own server, with
-  no price per seat, forever.
-- **Tracker with AI.** No-code AI agents work on the same board as your people. Delegate issues
-  to them, talk in comments, schedule their work and turn business processes into agent
-  workflows.
-- **Autopilot.** Run the tracker from your AI app, such as Claude Code, Claude or ChatGPT. Say
-  what you need in plain words, and it creates the issues and puts agents to work on them.
-
-## Community features
-
-| Area | What you get |
-| --------- | ------------------------------------------------------------------------------------- |
-| Product management | Kanban, table, timeline, and calendar views · cycles · custom fields · dashboards · docs · notes boards · project templates · import from Linear, Trello, and Plane |
-| AI agents | Agents as project members · internal on any model, or external on your coding CLI · runs start on an @mention, an assignment, or a schedule |
-| Platform | REST API with OpenAPI · MCP server · webhooks · pull requests from 5 forges · SSO over OIDC and SCIM · passkeys and Google sign-in |
-| 14 languages | English · Українська · Русский · 简体中文 · 繁體中文 · العربية · Français · فارسی · Português (Brasil) · Bahasa Indonesia · Español · 한국어 · Türkçe · Italiano |
-
-<details>
-<summary><b>Product management</b>: the full list</summary>
-
-- Configure issues per project: custom fields, labels, states, and issue types
-- Kanban, table, timeline, and calendar views. Save a view as a tab with its own filters,
-  fields, and two-level grouping, for the whole project or only for you. Each person orders and
-  hides their own tabs
-- Cycles that time-box the work. Unfinished issues move to the next cycle
-- Subtasks, checklists, attachments, and links between issues: blocks, relates, duplicates
-- Comment threads with replies, and @mentions of people and agents
-- Project dashboards: throughput, burnup with a projected completion date, breakdown, and pulse
-- Quick actions on an issue, and automatic assignment when an issue moves to a state
-- Docs: Markdown pages in a tree, with revision history, private and locked pages, embedded
-  files, comments, @mentions, and links to issues
-- Notes boards: sticky notes on a canvas, with colors, checklists, and connections
-- Share a view, an issue, or a document by public link, read-only and without sign-in
-- Initiatives that track related work across projects, led by a team or global to the
-  workspace, as a table or a timeline
-- Project templates: save a project as a template for your team, or publish it to the gallery
-  at itsaplan.dev
-- Import projects from [Linear](docs/importing-from-linear.md),
-  [Trello](docs/importing-from-trello.md), and [Plane](docs/importing-from-plane.md)
-- Auto-archive, a notification inbox, and role-based access control
-
-</details>
-
-<details>
-<summary><b>AI agents</b>: the full list</summary>
-
-- Agents as project members, with their own permissions and assigned issues
-- Internal agents run on the instance. Configure the model, system prompt, tools, and
-  reusable skills, written inline or imported from a GitHub repository
-- External agents run on your machine, under your own account.
-  [`@itsaplan/runner`](packages/runner) gives each task to Claude Code, Codex, Antigravity CLI,
-  GitHub Copilot CLI, opencode, Pi, Oh My Pi, Mastra Code, or any command that reads stdin
-- Your own code can also take tasks from the run queue through the API
-- A run starts on an @mention in a comment on an issue or a document, on an assignment, or on a
-  schedule. A schedule starts on a timer or when an issue moves to a state
-- Tokens and cost of every run, by agent, project, and model
-- Tools for other services: email over IMAP and SMTP, Microsoft 365 Mail, Notion, Baserow,
-  Telegram, Slack, Discord, Threads, X, Instagram, Jina, Firecrawl, Keenable, DataForSEO, Gitea,
-  Forgejo, GitHub, and GitLab
-- Images, video, music, and speech from the models on
-  [Kie](https://kie.ai?ref=0b6eb19939298accdf58e18b1a92a26e): Nano Banana, Seedream, Kling,
-  Veo, Suno, and others, with one API key
-- Chat with each agent, with its own history. Turn chat off for an agent that only works on
-  mentions, assignments, and schedules
-- Chat with an external agent too. The runner answers from your machine, streams the reply and
-  its tool calls, and resumes the same coding agent session on each message
-
-</details>
-
-<details>
-<summary><b>Platform</b>: the full list</summary>
-
-- REST API with an OpenAPI reference and API keys
-- MCP server, so an external assistant can read and change issues through the same API
-- Pull requests from GitHub, GitLab, Gitea, Forgejo, and Bitbucket. "Fixes KEY-42" links the
-  pull request to the issue, and the issue moves when the pull request opens and merges
-- Outgoing webhooks for the events you pick, with signed payloads, retries, and a delivery log
-- Sign-in with an email or username and a password, a passkey, Google, or your identity provider
-  over OIDC. SCIM keeps accounts in sync with your directory
-- Notifications by email (SMTP, Resend, or Microsoft 365), Telegram, Slack, and Discord, with
-  preferences for each member
-- Instance administration: storage limits, the mail provider, and instance-wide settings
-
-</details>
-
-## It's a Plan Cloud
-
-<a href="https://itsaplan.dev/cloud"><img src="assets/cloud-button.svg" alt="Try Cloud for $0" height="40" /></a>
-
-We run it for you, with no server to set up or update. You get a ready address such as
-`acme.itsaplan.cloud` and a separate database, backed up every day. Cloud is in beta.
-
-| | Start | Team | Business |
-| --- | :-: | :-: | :-: |
-| | $20 a month<br>or $200 a year | $49 a month<br>or $490 a year | $199 a month<br>or $1,990 a year |
-| License included | Team | Team | Pro |
-| People | Unlimited | Unlimited | Unlimited |
-| Issues, docs, notes | Unlimited | Unlimited | Unlimited |
-| Teams | 1 | 5 | 30 |
-| Internal agent runs at once | 3 | 10 | 25 |
-| Each run | Up to 20 min | Up to 30 min | Up to 60 min |
-| Schedules | Every hour | Every 15 min | Every 5 min |
-| Run traces kept | 30 days | 90 days | 1 year |
-| Storage | 100 GB | 250 GB | 1.5 TB |
-| One file | Up to 25 MB | Up to 50 MB | Up to 90 MB |
-| API requests per key | 300 a minute | 600 a minute | 1,200 a minute |
-| SSO, audit log, portal | — | — | ✓ |
-
-Every plan starts with a 7-day free trial. Agents run on your own model keys, and your provider
-bills you for the tokens. External agents run on your own machine and have no limit.
-
-[See the Cloud plans →](https://itsaplan.dev/cloud)
-
-## Self-hosted Team and Pro
-
-<a href="https://itsaplan.dev/pro"><img src="assets/pro-banner.svg" alt="It's a Plan Team: run your issue tracker up to 91% cheaper than Linear, Jira, Asana and Plane. $240 a year for the whole instance, any number of people." width="100%" /></a>
-
-Bring the whole team to your own server. Team and Pro add full control over workspaces, agents and spend.
-
-> [!TIP]
-> **Team is $240 a year, Pro is $500 a year, for the whole instance, 1 person or 500.** Each
-> plan starts with a 7-day free trial. Fast Deploy installs it on your own server in about 5
-> minutes.
-
-| | Community | Team | Pro |
-| --- | :-: | :-: | :-: |
-| | Free, open source | $240 a year<br>or $24 a month | $500 a year<br>or $50 a month |
-| | | <a href="https://itsaplan.dev/pro#buy-team"><img src="assets/try-team-button.svg" alt="Try Team" height="36" /></a> | <a href="https://itsaplan.dev/pro#buy-pro"><img src="assets/try-pro-button.svg" alt="Try Pro" height="36" /></a> |
-| **Tracker** | | | |
-| Issues, cycles, docs, dashboards | ✓ | ✓ | ✓ |
-| Workspaces | 1 | Unlimited | Unlimited |
-| Workspace dashboard | — | ✓ | ✓ |
-| Import from Plane, Linear, Trello | ✓ | ✓ | ✓ |
-| Import from Jira and Asana | — | ✓ | ✓ |
-| Fast Deploy | — | ✓ | ✓ |
-| **AI agents** | | | |
-| Agents, schedules, MCP | ✓ | ✓ | ✓ |
-| Agent workflows and Pro tools | — | ✓ | ✓ |
-| Extra integrations for agents, such as Exa | — | ✓ | ✓ |
-| Advanced AI analytics | — | ✓ | ✓ |
-| AI budgets per workspace, team, project | — | ✓ | ✓ |
-| AI budgets per person | — | — | ✓ |
-| **Security** | | | |
-| OIDC and SCIM for the instance | ✓ | ✓ | ✓ |
-| SAML or OIDC and SCIM per workspace | — | — | ✓ |
-| Audit log | — | — | ✓ |
-| **Requests** | | | |
-| Requests from outside the team | — | ✓ | ✓ |
-| Requests through the API and MCP | — | ✓ | ✓ |
-| Public forms | — | — | ✓ |
-| Help center portal for your users | — | — | ✓ |
-
-[See what each feature does →](https://itsaplan.dev/pro)
-
-Three ways to run Team or Pro:
-
-- **[Fast Deploy](https://itsaplan.dev/pro#fast-deploy)** installs it on your own Hetzner,
-  Vultr or DigitalOcean server in about 5 minutes. Updates take one click.
-- **[Railway](docs/railway.md):** the template runs it in one click.
-- **By hand:** deploy on [Docker](docs/self-hosting.md), [Coolify](docs/coolify.md) or
-  [Kubernetes](docs/helm.md).
-
-On Railway and by hand, enter the key in god mode under **License**. The key turns on its plan.
-Without a valid key, the instance runs as Community. Your data stays when you switch plans.
-
-## Getting started
-
-### Start on Cloud
-
-[Start a 7-day Cloud trial](https://itsaplan.dev/cloud) and pick an address for your workspace.
-There is nothing to install. See [It's a Plan Cloud](#its-a-plan-cloud).
-
-### Deploy on Railway — recommended
-
-[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/its-a-plan?referralCode=lQ5O6i&utm_medium=integration&utm_source=button&utm_campaign=itsaplan)
-
-The whole stack in one click, with no server to maintain. You give Railway two hostnames,
-and it generates every secret. You need a domain of your own: [the guide](docs/railway.md)
-explains why, and what to do after the deploy.
-
-### Fast Deploy for Team and Pro
-
-With a Team or Pro license, [Fast Deploy](https://itsaplan.dev/account/hosting) installs it on
-a new server in your Hetzner, Vultr or DigitalOcean account. See
-[Self-hosted Team and Pro](#self-hosted-team-and-pro).
-
-### Try it on your machine
-
-Requirements: Docker and [Bun](https://bun.sh).
-
-```bash
-git clone https://github.com/croffasia/itsaplan.git
-cd itsaplan
-bun install
-bun run setup   # answer "Try it"
+```sh
+./scripts/setup.sh            # add wasm target, worker-build, create D1/R2
+# put the printed database_id into wrangler.toml
+make migrate-local            # apply migrations to the local D1
+make dev                      # npx wrangler dev -> http://localhost:8787
 ```
 
-It picks free ports, generates the secrets, starts the whole stack in Docker, and opens
-<http://localhost:3001>. Everything runs on localhost, so no domain and no reverse proxy are
-needed. Run it again later to restart the instance; the data stays.
+The first account created becomes the instance owner (`user.role = 'god'`).
+Sign-up creates a personal workspace, a team and a session cookie. Create a
+project in the sidebar, then add and move issues on the board.
 
-### Everything else
+## Deploy
 
-- [Deploy on Railway](docs/railway.md) — one-click hosted deploy from the template
-- [Self-hosting](docs/self-hosting.md) — the full production setup, secrets, and updates
-- [Deploy on Coolify](docs/coolify.md) — the same stack on a Coolify instance
-- [Deploy on Kubernetes](docs/helm.md) — Helm chart for any Kubernetes cluster
-- [Local development](docs/development.md) — running the apps on the host, and the tests
-- [Coding agent setup](docs/runner.md) — the config for each CLI that `@itsaplan/runner` runs
-- [Agent endpoint](docs/agent-endpoint.md) — the instance sends an external agent's tasks to a URL that you run, such as an AWS Lambda function
+```sh
+npx wrangler d1 create itsaplan          # put database_id into wrangler.toml
+npx wrangler r2 bucket create itsaplan-attachments
+npx wrangler d1 migrations apply itsaplan --remote
+npx wrangler deploy
+```
 
-## Built with
+Set secrets with `npx wrangler secret put <NAME>`:
 
-| Layer     | Technology                                               |
-| --------- | -------------------------------------------------------- |
-| Runtime   | [Bun](https://bun.sh) + [Turborepo](https://turbo.build) |
-| Backend   | [Elysia](https://elysiajs.com/)                          |
-| Frontend  | [Next.js](https://nextjs.org/) App Router, SSR           |
-| UI        | [shadcn/ui](https://ui.shadcn.com/) + Tailwind v4        |
-| Auth      | [better-auth](https://better-auth.com/)                  |
-| Database  | [Drizzle](https://orm.drizzle.team/) + PostgreSQL        |
-| Storage   | S3-compatible object store (RustFS)                      |
-| AI agents | [Mastra](https://github.com/mastra-ai/mastra)            |
+- `SCIM_TOKEN` enables SCIM 2.0 provisioning under `/scim/v2`
+- `IMPORT_ENCRYPTION_KEY` encrypts stored import credentials (AES-128-GCM)
+- `AI_API_KEY` (plus optional `AI_API_BASE`, `AI_MODEL`) lets queued agent chats
+  call an OpenAI-compatible chat completions endpoint
+- `EMAIL_API_KEY` (plus `EMAIL_FROM`, `EMAIL_API_BASE`) sends verification,
+  reset and notification email through a Resend-compatible API
+- `VAPID_PRIVATE_KEY`, `VAPID_PUBLIC_KEY` and `VAPID_SUBJECT` enable Web Push
+- `GOOGLE_CLIENT_SECRET`, `OIDC_CLIENT_SECRET`, `GITHUB_CLIENT_SECRET`,
+  `GITHUB_WEBHOOK_SECRET` enable the matching sign-in and git integrations
+- `CF_API_TOKEN` and `CF_ACCOUNT_ID` let the Worker provision and query remote
+  tenant D1 databases
 
-## Contributing
+Plain variables live in `wrangler.toml`; see `.env.example` for the full list.
+Set `ALLOWED_ORIGINS` to the web origins that may send cookie-authenticated
+requests. `APP_URL` is used in verification and reset links.
 
-Issues and pull requests are welcome — bug fixes, features, docs, all of it. Start with
-[CONTRIBUTING.md](CONTRIBUTING.md). It covers the setup, the conventions, and how a change
-gets merged. Be kind; we follow a [Code of Conduct](CODE_OF_CONDUCT.md).
+## Multi-tenant D1
 
-Thank you to everyone who has contributed to It's a Plan:
+A single installation can serve multiple tenants, each with its own D1 database
+(the D1 size limit is 10 GiB per database). Tenants live in the shared `DB`
+binding in the `tenant` table. A request selects a tenant with the
+`x-tenant-id` header, a registered host name (`tenant_host`), or the first host
+label when `TENANT_SUBDOMAIN=true`. Requests without a tenant use the shared
+database (`default` tenant).
 
-<a href="https://github.com/croffasia/itsaplan/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=croffasia/itsaplan&columns=20" alt="Contributors" />
-</a>
+Tenant database modes:
 
-Not ready to contribute code? [Star the repo](https://github.com/croffasia/itsaplan) and share
-it — it is the simplest way to help the project grow.
+- `shared`: uses the default `DB` binding (single-tenant or default tenant)
+- `binding`: uses a named D1 binding added to `wrangler.toml`
+- `remote`: uses a D1 database through the Cloudflare API; can be provisioned
+  automatically from the Worker when `CF_API_TOKEN` and `CF_ACCOUNT_ID` exist
 
-## Security
+Manage tenants as the instance owner:
 
-Found a vulnerability? Report it privately through
-[GitHub Security Advisories](https://github.com/croffasia/itsaplan/security/advisories/new),
-not a public issue, so we can fix it first. Details in [SECURITY.md](SECURITY.md).
+- `GET /admin/tenants`, `POST /admin/tenants` — list and create tenants
+  (`mode`, `bindingName`, `databaseId`, `host`, `autoCreate`)
+- `GET|PATCH|DELETE /admin/tenants/:id` — inspect, update or remove a tenant
+- `POST /admin/tenants/:id/provision` — create a remote D1 database, run all
+  migrations and switch the tenant to it
+- `POST /admin/tenants/:id/migrate` — move a tenant to a dedicated database
+  (`mode: "binding" | "remote"`, optional `bindingName` / `databaseId`,
+  `copyData` default true). The target is migrated and receives a copy of the
+  shared database tables. Use this while the shared database holds one tenant's
+  data, or export/import manually otherwise.
+- `GET /admin/tenants/:id/usage` — storage used, limit and status
 
-## License
+Storage checks run on every cron tick. Status becomes `warning` at 80%,
+`critical` at 95% and `full` at 100%; responses carry
+`x-itsaplan-storage-warning` when not `ok`, and write requests answer 507 with
+code `TENANT_STORAGE_FULL` when the database is full. `D1_MAX_BYTES` overrides
+the default limit (10 GiB), `SHARED_DATABASE_ID` enables size checks for the
+shared database, and `D1_MAX_BYTES` / `SHARED_DATABASE_ID` are read from vars.
 
-Copyright © 2026 Andrii Poluosmak.
+See [docs/multi-tenant.md](docs/multi-tenant.md) for details.
 
-[AGPL-3.0](LICENSE), except `packages/runner`, which is
-[Apache-2.0](packages/runner/LICENSE).
+## Architecture
 
-A commercial licence is available if AGPL-3.0 does not fit your company. Ask on
-[Telegram](https://telegram.me/croffasia).
+| Concern | Implementation |
+| --- | --- |
+| HTTP entry | `src/lib.rs`: `#[event(fetch)]`, CSRF origin check, CORS, tenant routing, dispatch |
+| Data | `src/util.rs`: tenant-aware D1 helpers (binding and remote API), shared registry helpers, `Val` binds |
+| Tenants | `src/handlers/tenants.rs`: registry, routing, provisioning, migration, storage checks |
+| Auth | `src/auth.rs`: PBKDF2-SHA256 passwords, sessions, API keys |
+| Access control | `src/access.rs`: workspace/team/project roles and permission matrix |
+| Workspaces | `src/handlers/workspaces.rs`: workspaces, teams, managers, invites |
+| Projects | `src/handlers/projects.rs`: projects, columns, types, labels, roles, members, views, cycles, initiatives, webhooks |
+| Issues | `src/handlers/issues.rs`: issues, comments, activity, links, shares, attachments |
+| Live updates | `src/handlers/sync.rs` + revision triggers in the migrations |
+| Background | `src/handlers/background.rs`: cron jobs per tenant |
+| Notifications | `src/handlers/notify.rs`, `push.rs`: inbox, email, Web Push, Slack/Discord/Telegram |
+| MCP OAuth | `src/handlers/oauth.rs`: dynamic client registration, authorize, token |
+| Features | `fields.rs`, `docs.rs`, `extras.rs`: fields, checklists, work logs, templates, boards, dashboards, documents, note boards, analytics, notifications, agents, imports |
+| Platform | `runtime.rs`: MCP JSON-RPC server and agent runner protocol; `platform.rs`: signed webhook delivery, link previews, SCIM 2.0; `passkey.rs`: WebAuthn; `git.rs`: GitHub OAuth, PR webhook and sync |
+| Web UI | `web/index.html`, `web/app.js`, `web/style.css` served by the Worker |
+
+### Auth
+
+- Email/password sign-up and sign-in. Passwords use PBKDF2-HMAC-SHA256 with
+  100,000 iterations and a per-user random salt. Session tokens are random
+  192-bit values stored hashed in `session`; the cookie is `HttpOnly`,
+  `SameSite=Lax` and `Secure` on HTTPS.
+- API keys (`sk_…`) are shown once, stored hashed, and accepted via `x-api-key`
+  or `Authorization: Bearer`.
+- Email verification and reset use single-use hashed tokens in `email_token`.
+  `AUTH_DEV_TOKENS=true` returns tokens while no email API is configured.
+- Google and generic OIDC sign-in use the authorization code flow; the callback
+  is `<origin>/api/auth/oauth/<provider>/callback`.
+- WebAuthn passkeys (`ES256`) register via `POST /api/auth/passkey/register/*`
+  and sign in via `POST /api/auth/passkey/login/*`; `GET /account/passkeys`
+  lists them and `DELETE /account/passkeys/:id` removes one.
+- MCP clients use OAuth 2.1 with PKCE (`/oauth/register`, `/oauth/authorize`,
+  `/oauth/token`, metadata under `/.well-known/`).
+- Cookie-authenticated writes require a trusted `Origin`
+  (`ALLOWED_ORIGINS` or the Worker's own origin), else 403
+  `CSRF_ORIGIN_REJECTED`.
+
+### Access model
+
+- `workspace_manager`: `owner` reaches every project; `admin` has read-only
+  access to every project in the workspace.
+- `team_member`: `owner` owns every project of the team; `manager` is
+  read-only; `member` reaches joined projects.
+- `project_member`: `owner` bypasses the permission matrix; `member` may carry a
+  `role_id` pointing at `project_role.permissions` (JSON list such as
+  `["work_items:read"]`).
+- Default projects have five columns (Backlog, Todo, In Progress, Done,
+  Canceled) and three issue types (Task, Bug, Feature).
+
+### Revision engine
+
+SQLite triggers bump `revision` counters when issues, labels, comments or links
+change. `GET /sync/rev?scopes=board:1,issue:42,inbox:1:<userId>` returns
+counters for readable scopes; inaccessible scopes answer `"0"`. New
+notifications bump the recipient's `inbox` scope. The web UI polls the board
+scope and refetches when it moves.
+
+### Background jobs
+
+A cron trigger runs every minute for every tenant route. `POST /jobs/run` runs
+the same jobs on demand for the instance owner. Each run does:
+
+- expired session, API key, OAuth code/token and share link cleanup
+- signed webhook delivery retries with backoff (1, 5, 15, 60 minutes, 5 max)
+- due snoozed notification delivery
+- auto-archive using `project_setting.auto_archive` thresholds
+- cycle rollover: open issues of an ended cycle move to the next cycle
+- due agent schedules, pending import jobs, queued agent chat messages
+- tenant storage refresh (`warning` / `critical` / `full`)
+
+### Main endpoints
+
+- Auth: `/api/auth/*` (sign-up, sign-in, session, verification, password reset,
+  Google/OIDC, passkey)
+- Workspaces, teams, invites, SCIM 2.0 (`/scim/v2/*`)
+- Projects, columns, labels, issue types, roles, views, cycles, initiatives,
+  webhooks, repositories, git connections
+- Issues, comments, activity, links, shares, attachments
+- Documents, note boards, checklists, work logs, custom fields, templates,
+  boards, dashboards, analytics, favorites, notifications
+- Sync, link previews, push subscriptions, avatars, account preferences
+- Agent runs: `/agent-chats/claim`, `/agent-chats/invoke`,
+  `/agent-chats/:id/heartbeat|events|result`
+- Team integrations: `/teams/:id/integrations*`
+- MCP: `POST /mcp` (JSON-RPC, 39 tools)
+- Admin: `/admin/tenants*`
+
+`projectKey` is `KEY` when unique among the caller's projects, or
+`<team>.<KEY>` where `<team>` is the team slug or numeric team id.
+
+## Tooling
+
+```sh
+make check         # cargo check --target wasm32-unknown-unknown
+make fmt           # cargo fmt --all
+make lint          # cargo clippy --target wasm32-unknown-unknown --all-targets
+make build         # worker-build --release
+make migrate-local # apply migrations to local D1
+make dev           # npx wrangler dev
+make deploy        # npx wrangler deploy
+```
+
+`.cargo/config.toml` adds `cargo check-wasm`, `cargo lint` and
+`cargo build-worker` aliases. CI runs fmt, clippy, check, `worker-build` and
+local migrations (`.github/workflows/ci.yml`); deploy workflow uses repository
+secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
+
+## Limitations
+
+- No token-by-token agent streaming: agent trace events are stored in D1 and
+  read by polling the events route.
+- Document realtime collaboration, document assets and fine-grained document
+  access controls are not implemented.
+- Import jobs map Plane, Linear and Trello states to columns with a fixed
+  state-type mapping.
+- Workspace admin, team management, git connections, account security and
+  owner screens use the API; the embedded UI covers sign-in, projects, the
+  board, issue drawer, documents, note boards, analytics, notifications and
+  project settings.
+- Shared-database tenants see the same data. Give every additional tenant its
+  own database (`binding` or `remote`).
+
+The schema is SQLite/D1. IDs use `INTEGER PRIMARY KEY AUTOINCREMENT`; sequence
+allocation uses `UPDATE project ... RETURNING`.

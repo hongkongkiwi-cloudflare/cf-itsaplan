@@ -1,46 +1,14 @@
-# dependencies
-node_modules
-.pnp
-.pnp.js
-
-# builds
-dist
-.next
-out
-build
-
-# turbo
-.turbo
-
-# env
-.env
-.env.local
-.env.*.local
-.env.test
-
-# logs
+/target
+/build
+/.wrangler
+/wrangler.toml.local
+/.dev.vars
+/.env
+/.env.*
+!.env.example
 *.log
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-
-# editors
-.vscode/*
-!.vscode/extensions.json
-.idea
-
-# misc
 .DS_Store
-*.pem
-coverage
-.playwright-mcp
-
-# typescript incremental build cache
-*.tsbuildinfo
-
-# local agent tooling (may contain credentials)
-.codex/
-.claude/settings.local.json
-
-# agent scratch space (test docs, drafts)
+.idea
+.vscode/
 .workspace/
+.coverage/

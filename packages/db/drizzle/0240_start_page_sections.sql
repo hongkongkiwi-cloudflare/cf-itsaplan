@@ -1,2 +1,0 @@
-ALTER TABLE "user_preference" DROP CONSTRAINT "user_preference_start_page_check";--> statement-breakpoint
-ALTER TABLE "user_preference" ADD CONSTRAINT "user_preference_start_page_check" CHECK ("user_preference"."start_page" IN ('home', 'inbox', 'work-items', 'cycles', 'initiatives', 'documents', 'notes', 'dashboard'));

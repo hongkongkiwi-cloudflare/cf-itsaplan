@@ -1,1 +1,0 @@
-ALTER TABLE "cycle" ADD COLUMN "completed_at" timestamp with time zone;

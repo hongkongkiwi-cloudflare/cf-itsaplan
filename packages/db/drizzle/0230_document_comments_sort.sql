@@ -1,2 +1,0 @@
-ALTER TABLE "user_preference" ADD COLUMN "document_comments_sort" text DEFAULT 'position' NOT NULL;--> statement-breakpoint
-ALTER TABLE "user_preference" ADD CONSTRAINT "user_preference_document_comments_sort_check" CHECK ("user_preference"."document_comments_sort" IN ('position', 'created'));

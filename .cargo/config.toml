@@ -1,0 +1,4 @@
+[alias]
+check-wasm = "check --target wasm32-unknown-unknown"
+lint = "clippy --target wasm32-unknown-unknown"
+build-worker = "build --target wasm32-unknown-unknown --release"
