@@ -21,6 +21,8 @@ jobs:
         run: cargo clippy --target wasm32-unknown-unknown --all-targets
       - name: Check
         run: cargo check --target wasm32-unknown-unknown
+      - name: Test
+        run: cargo test --lib
       - name: Install worker-build
         run: cargo install worker-build --locked
       - name: Build Worker

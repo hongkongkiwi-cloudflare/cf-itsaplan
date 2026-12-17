@@ -17,8 +17,8 @@ use worker::{
 use crate::access::{accessible_projects, resolve_project_key};
 use crate::error::ApiError;
 use crate::handlers::{
-    background, docs, extras, fields, git, issues, oauth, passkey, platform, projects, runtime,
-    sync, tenants, workspaces,
+    account, background, docs, extras, fields, git, god, issues, oauth, openapi, passkey, platform,
+    projects, runtime, sync, tenants, workspaces,
 };
 use crate::util::{clear_tenant_route, first, parse_id, set_tenant_route, var, ApiResponse};
 
@@ -153,6 +153,8 @@ fn is_api_path(path: &str) -> bool {
             | "oauth"
             | "jobs"
             | "admin"
+            | "god"
+            | "openapi.json"
             | ".well-known"
     )
 }
@@ -288,7 +290,7 @@ async fn dispatch(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
             let oidc = auth::oidc_enabled(env, "oidc");
             return Ok(ApiResponse::ok(json!({
                 "registration": "open",
-                "magicLink": false,
+                "magicLink": true,
                 "requireEmailVerification": matches!(
                     var(env, "REQUIRE_EMAIL_VERIFICATION")
                         .map(|v| v.trim().to_lowercase())
@@ -305,6 +307,34 @@ async fn dispatch(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
             })));
         }
         ("GET", ["embed-sites"]) => return Ok(ApiResponse::ok(json!([]))),
+        ("GET", ["openapi.json"]) => return Ok(openapi::spec()),
+        ("GET", ["api", "docs"]) => return Ok(openapi::docs()),
+
+        // Owner admin
+        ("GET", ["god", "users"]) => {
+            let user = auth::require_auth(env, req).await?;
+            return god::list_users(env, &user, req).await;
+        }
+        ("GET", ["god", "users", id]) => {
+            let user = auth::require_auth(env, req).await?;
+            return god::get_user(env, &user, id).await;
+        }
+        ("PATCH", ["god", "users", id]) => {
+            let user = auth::require_auth(env, req).await?;
+            return god::update_user(env, &user, id, req).await;
+        }
+        ("DELETE", ["god", "users", id]) => {
+            let user = auth::require_auth(env, req).await?;
+            return god::delete_user(env, &user, id).await;
+        }
+        ("GET", ["god", "stats"]) => {
+            let user = auth::require_auth(env, req).await?;
+            return god::stats(env, &user).await;
+        }
+        ("GET", ["god", "roles"]) => {
+            let user = auth::require_auth(env, req).await?;
+            return god::list_roles(env, &user).await;
+        }
 
         // Auth
         ("POST", ["api", "auth", "sign-up", "email"]) => return auth::sign_up(env, req).await,
@@ -314,6 +344,13 @@ async fn dispatch(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
         }
         ("GET", ["api", "auth", "verify-email"]) | ("POST", ["api", "auth", "verify-email"]) => {
             return auth::verify_email(env, req).await;
+        }
+        ("POST", ["api", "auth", "magic-link"]) => return auth::magic_link_request(env, req).await,
+        ("GET", ["api", "auth", "magic-link", "verify"]) => {
+            return auth::magic_link_verify(env, req).await
+        }
+        ("POST", ["api", "auth", "magic-link", "verify"]) => {
+            return auth::magic_link_verify(env, req).await
         }
         ("POST", ["api", "auth", "forgot-password"]) => {
             return auth::forgot_password(env, req).await;
@@ -1253,6 +1290,42 @@ async fn dispatch(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
             let user = auth::require_auth(env, req).await?;
             return extras::update_preferences(env, &user, req).await;
         }
+        ("GET", ["account", "connected-apps"]) => {
+            let user = auth::require_auth(env, req).await?;
+            return account::list_connected_apps(env, &user).await;
+        }
+        ("DELETE", ["account", "connected-apps", client_id]) => {
+            let user = auth::require_auth(env, req).await?;
+            return account::revoke_connected_app(env, &user, client_id).await;
+        }
+        ("GET", ["account", "notification-preferences"]) => {
+            let user = auth::require_auth(env, req).await?;
+            return account::get_notification_preferences(env, &user).await;
+        }
+        ("PATCH", ["account", "notification-preferences"]) => {
+            let user = auth::require_auth(env, req).await?;
+            return account::update_notification_preferences(env, &user, req).await;
+        }
+        ("GET", ["projects", project_key, "notification-preferences"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let access = resolve_project_key(env, &user, project_key).await?;
+            return account::get_project_notification_preferences(env, &user, &access).await;
+        }
+        ("PUT", ["projects", project_key, "notification-preferences"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let access = resolve_project_key(env, &user, project_key).await?;
+            return account::set_project_notification_preferences(env, &user, &access, req).await;
+        }
+        ("GET", ["teams", id, "notification-settings"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let team_id = parse_id(id, "team")?;
+            return account::get_team_notification_settings(env, &user, team_id).await;
+        }
+        ("PATCH", ["teams", id, "notification-settings"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let team_id = parse_id(id, "team")?;
+            return account::update_team_notification_settings(env, &user, team_id, req).await;
+        }
         ("GET", ["me", "home", "counts"]) => {
             let user = auth::require_auth(env, req).await?;
             return extras::home_counts(env, &user).await;
@@ -1996,4 +2069,70 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> worker::Result<Resp
         );
     }
     into_worker_response(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_hash_round_trips() {
+        let hash = auth::hash_password("correct horse battery staple").unwrap();
+        assert!(auth::verify_password("correct horse battery staple", &hash));
+        assert!(!auth::verify_password("wrong password", &hash));
+    }
+
+    #[test]
+    fn email_normalization_and_validation() {
+        assert_eq!(
+            util::normalize_email("  User@Example.COM ").unwrap(),
+            "user@example.com"
+        );
+        assert!(util::normalize_email("not-an-email").is_err());
+        assert!(util::normalize_email("a @example.com").is_err());
+    }
+
+    #[test]
+    fn slugify_handles_punctuation() {
+        assert_eq!(util::slugify("Hello, World!"), "hello-world");
+        assert_eq!(util::slugify("  My Team / 2 "), "my-team-2");
+    }
+
+    #[test]
+    fn require_text_enforces_bounds() {
+        assert_eq!(util::require_text("name", "  abc  ", 1, 10).unwrap(), "abc");
+        assert!(util::require_text("name", "", 1, 10).is_err());
+        assert!(util::require_text("name", "abcdef", 1, 3).is_err());
+    }
+
+    #[test]
+    fn b64url_round_trips() {
+        let bytes = [0u8, 1, 2, 250, 251, 252, 253, 254, 255];
+        let encoded = handlers::push::b64url_encode(&bytes);
+        assert_eq!(handlers::push::b64url_decode(&encoded).unwrap(), bytes);
+    }
+
+    #[test]
+    fn openapi_spec_lists_core_routes() {
+        let resp = handlers::openapi::spec();
+        assert_eq!(resp.status, 200);
+        let doc: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(doc["openapi"], "3.1.0");
+        assert!(doc["paths"]["/api/auth/magic-link"]["post"].is_object());
+        assert!(doc["paths"]["/account/connected-apps"]["get"].is_object());
+        assert!(doc["paths"]["/god/users"]["get"].is_object());
+        assert!(doc["paths"]["/mcp"]["post"].is_object());
+    }
+
+    #[test]
+    fn default_role_permissions_include_core_resources() {
+        for permission in [
+            "work_items:read",
+            "cycles:read",
+            "documents:read",
+            "members_manage:read",
+        ] {
+            assert!(access::DEFAULT_ROLE_PERMISSIONS.contains(&permission));
+        }
+    }
 }

@@ -1,10 +1,13 @@
-.PHONY: check fmt fmt-check lint build dev deploy migrate-local migrate-remote clean
+.PHONY: check fmt fmt-check lint test build dev deploy migrate-local migrate-remote clean
 
 CARGO ?= cargo
 WRANGLER ?= npx wrangler
 
 check:
 	$(CARGO) check --target wasm32-unknown-unknown
+
+test:
+	$(CARGO) test --lib
 
 fmt:
 	$(CARGO) fmt --all

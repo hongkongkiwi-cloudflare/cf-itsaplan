@@ -341,6 +341,12 @@ async function loadTab(tab) {
   }
   try {
     if (tab === 'documents') await renderDocuments();
+    else if (tab === 'cycles') await renderCycles();
+    else if (tab === 'initiatives') await renderInitiatives();
+    else if (tab === 'dashboards') await renderDashboards();
+    else if (tab === 'schedules') await renderSchedules();
+    else if (tab === 'members') await renderMembers();
+    else if (tab === 'mcp') await renderMcp();
     else if (tab === 'notes') await renderNotes();
     else if (tab === 'analytics') await renderAnalytics();
     else if (tab === 'notifications') await renderNotifications();
@@ -564,6 +570,217 @@ async function renderNotes() {
       await renderNotes();
     } catch (error) { toast(error.message); }
   });
+}
+
+async function renderCycles() {
+  const pathKey = encodeURIComponent(state.current.project.pathKey);
+  const cycles = (await api(`/projects/${pathKey}/cycles`)) || [];
+  $('panel').innerHTML = `
+    <div class="stack">
+      <h3>Cycles</h3>
+      <form id="cycle-form" class="row">
+        <input name="name" placeholder="Cycle name" required maxlength="80" />
+        <input name="startsAt" type="date" />
+        <input name="endsAt" type="date" />
+        <button type="submit">Create cycle</button>
+      </form>
+      <div class="stack compact">
+        ${cycles.map((c) => `<div class="asset-row"><span>#${c.number} ${esc(c.name)} ${c.startsAt ? `· ${esc(String(c.startsAt).slice(0, 10))}` : ''}${c.endsAt ? ` → ${esc(String(c.endsAt).slice(0, 10))}` : ''}</span><button type="button" class="danger" data-del-cycle="${c.id}">Delete</button></div>`).join('') || '<p class="muted">No cycles yet.</p>'}
+      </div>
+    </div>`;
+  $('cycle-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    const body = { name: String(form.get('name') || '') };
+    const startsAt = String(form.get('startsAt') || '').trim();
+    const endsAt = String(form.get('endsAt') || '').trim();
+    if (startsAt) body.startsAt = startsAt;
+    if (endsAt) body.endsAt = endsAt;
+    try {
+      await api(`/projects/${pathKey}/cycles`, { method: 'POST', json: body });
+      await renderCycles();
+    } catch (error) { toast(error.message); }
+  });
+  $('panel').querySelectorAll('button[data-del-cycle]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Delete this cycle?')) return;
+    try {
+      await api(`/cycles/${b.dataset.delCycle}`, { method: 'DELETE' });
+      await renderCycles();
+    } catch (error) { toast(error.message); }
+  }));
+}
+
+async function renderInitiatives() {
+  const workspaceId = state.current.project.workspaceId;
+  const items = (await api(`/workspaces/${workspaceId}/initiatives`)) || [];
+  $('panel').innerHTML = `
+    <div class="stack">
+      <h3>Initiatives</h3>
+      <form id="initiative-form" class="row">
+        <input name="title" placeholder="Initiative title" required maxlength="160" />
+        <input name="description" placeholder="Description" />
+        <button type="submit">Create initiative</button>
+      </form>
+      <div class="stack compact">
+        ${items.map((i) => `<div class="asset-row"><span>${esc(i.title)} · ${esc(i.status || 'active')}</span><button type="button" class="danger" data-del-initiative="${i.id}">Delete</button></div>`).join('') || '<p class="muted">No initiatives yet.</p>'}
+      </div>
+    </div>`;
+  $('initiative-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    try {
+      await api(`/workspaces/${workspaceId}/initiatives`, {
+        method: 'POST',
+        json: { title: String(form.get('title') || ''), description: String(form.get('description') || '') },
+      });
+      await renderInitiatives();
+    } catch (error) { toast(error.message); }
+  });
+  $('panel').querySelectorAll('button[data-del-initiative]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Delete this initiative?')) return;
+    try {
+      await api(`/initiatives/${b.dataset.delInitiative}`, { method: 'DELETE' });
+      await renderInitiatives();
+    } catch (error) { toast(error.message); }
+  }));
+}
+
+async function renderDashboards() {
+  const pathKey = encodeURIComponent(state.current.project.pathKey);
+  const dashboards = (await api(`/projects/${pathKey}/dashboards`)) || [];
+  $('panel').innerHTML = `
+    <div class="stack">
+      <h3>Dashboards</h3>
+      <form id="dashboard-form" class="row">
+        <input name="name" placeholder="Dashboard name" required maxlength="120" />
+        <button type="submit">Create dashboard</button>
+      </form>
+      <div class="stack compact">
+        ${dashboards.map((d) => `<div class="asset-row"><span>${esc(d.name)}</span><button type="button" class="danger" data-del-dashboard="${d.id}">Delete</button></div>`).join('') || '<p class="muted">No dashboards yet.</p>'}
+      </div>
+    </div>`;
+  $('dashboard-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    try {
+      await api(`/projects/${pathKey}/dashboards`, { method: 'POST', json: { name: String(form.get('name') || '') } });
+      await renderDashboards();
+    } catch (error) { toast(error.message); }
+  });
+  $('panel').querySelectorAll('button[data-del-dashboard]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Delete this dashboard?')) return;
+    try {
+      await api(`/dashboards/${b.dataset.delDashboard}`, { method: 'DELETE' });
+      await renderDashboards();
+    } catch (error) { toast(error.message); }
+  }));
+}
+
+async function renderSchedules() {
+  const pathKey = encodeURIComponent(state.current.project.pathKey);
+  const [schedules, agents] = await Promise.all([
+    api(`/projects/${pathKey}/agent-schedules`),
+    api(`/projects/${pathKey}/ai-agents/options`).catch(() => []),
+  ]);
+  $('panel').innerHTML = `
+    <div class="stack">
+      <h3>Agent schedules</h3>
+      <form id="schedule-tab-form" class="stack compact">
+        <div class="row">
+          <select name="agentId" required>${(agents || []).map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join('')}</select>
+          <input name="name" placeholder="Schedule name" required />
+          <input name="cron" value="0 9 * * 1" placeholder="Cron" required />
+          <input name="timezone" value="UTC" placeholder="Timezone" />
+        </div>
+        <div class="row">
+          <input name="prompt" placeholder="Prompt" required />
+          <button type="submit">Create schedule</button>
+        </div>
+      </form>
+      <div class="stack compact">
+        ${(schedules || []).map((s) => `<div class="asset-row"><span>${esc(s.name)} · <code>${esc(s.cron)}</code> · ${s.enabled ? 'enabled' : 'paused'}</span><button type="button" class="danger" data-del-schedule-tab="${s.id}">Delete</button></div>`).join('') || '<p class="muted">No schedules yet.</p>'}
+      </div>
+    </div>`;
+  $('schedule-tab-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (!agents || !agents.length) { toast('Create an AI agent first under Teams'); return; }
+    const form = new FormData(event.target);
+    try {
+      await api(`/projects/${pathKey}/agent-schedules`, {
+        method: 'POST',
+        json: {
+          agentId: Number(form.get('agentId')),
+          name: String(form.get('name') || ''),
+          prompt: String(form.get('prompt') || ''),
+          cron: String(form.get('cron') || '0 9 * * 1'),
+          timezone: String(form.get('timezone') || 'UTC'),
+        },
+      });
+      await renderSchedules();
+    } catch (error) { toast(error.message); }
+  });
+  $('panel').querySelectorAll('button[data-del-schedule-tab]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Delete this schedule?')) return;
+    try {
+      await api(`/projects/${pathKey}/agent-schedules/${b.dataset.delScheduleTab}`, { method: 'DELETE' });
+      await renderSchedules();
+    } catch (error) { toast(error.message); }
+  }));
+}
+
+async function renderMembers() {
+  const pathKey = encodeURIComponent(state.current.project.pathKey);
+  const members = (await api(`/projects/${pathKey}/members`)) || [];
+  $('panel').innerHTML = `
+    <div class="stack">
+      <h3>Project members</h3>
+      <div class="stack compact">
+        ${members.map((m) => `<div class="asset-row"><span>${esc(m.name)} (${esc(m.email)}) · ${esc(m.role)}${m.roleName ? ` · ${esc(m.roleName)}` : ''}</span><span class="row"><select data-project-member-role="${esc(m.userId)}">${['owner', 'member'].map((r) => `<option value="${r}" ${m.role === r ? 'selected' : ''}>${r}</option>`).join('')}</select><button type="button" class="danger" data-del-project-member="${esc(m.userId)}">Remove</button></span></div>`).join('') || '<p class="muted">No members yet.</p>'}
+      </div>
+      <form id="project-member-add" class="row">
+        <input name="email" type="email" placeholder="Member email" required />
+        <select name="role"><option value="member">member</option><option value="owner">owner</option></select>
+        <button type="submit">Add member</button>
+      </form>
+    </div>`;
+  $('project-member-add').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    try {
+      await api(`/projects/${pathKey}/members`, { method: 'POST', json: { email: String(form.get('email') || ''), role: String(form.get('role') || 'member') } });
+      await renderMembers();
+    } catch (error) { toast(error.message); }
+  });
+  $('panel').querySelectorAll('select[data-project-member-role]').forEach((sel) => sel.addEventListener('change', async () => {
+    try {
+      await api(`/projects/${pathKey}/members/${encodeURIComponent(sel.dataset.projectMemberRole)}`, { method: 'PATCH', json: { role: sel.value } });
+      toast('Role updated');
+    } catch (error) { toast(error.message); }
+  }));
+  $('panel').querySelectorAll('button[data-del-project-member]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Remove this member?')) return;
+    try {
+      await api(`/projects/${pathKey}/members/${encodeURIComponent(b.dataset.delProjectMember)}`, { method: 'DELETE' });
+      await renderMembers();
+    } catch (error) { toast(error.message); }
+  }));
+}
+
+async function renderMcp() {
+  const endpoint = `${window.location.origin}/mcp`;
+  const discovery = `${window.location.origin}/.well-known/oauth-protected-resource/mcp`;
+  $('panel').innerHTML = `
+    <div class="stack">
+      <h3>MCP</h3>
+      <p class="muted">Connect an MCP client (Claude, ChatGPT or another MCP tool) to this workspace. The client uses OAuth 2.1 with discovery; you approve access on the consent screen.</p>
+      <div class="comment"><div class="comment-meta">Server URL</div><p><code>${esc(endpoint)}</code></p></div>
+      <div class="comment"><div class="comment-meta">OAuth resource metadata</div><p><code>${esc(discovery)}</code></p></div>
+      <div class="row">
+        <a class="button" href="/api/docs" target="_blank" rel="noopener">Open API docs</a>
+        <a class="button" href="/openapi.json" target="_blank" rel="noopener">OpenAPI document</a>
+      </div>
+      <p class="muted">MCP access is controlled per team (MCP enabled) and per project (MCP enabled). Connected applications can be revoked under Account and security.</p>
+    </div>`;
 }
 
 function chartSvg(series) {
@@ -1076,6 +1293,21 @@ $('passkey-signin-btn').addEventListener('click', async () => {
   }
 });
 
+$('magic-link-btn').addEventListener('click', async () => {
+  const email = String(new FormData($('signin-form')).get('email') || '').trim();
+  if (!email) { authError(new Error('Enter your email first')); return; }
+  try {
+    const data = await api('/api/auth/magic-link', { method: 'POST', json: { email } });
+    if (data.magicLinkToken) {
+      const result = await api(`/api/auth/magic-link/verify?token=${encodeURIComponent(data.magicLinkToken)}`);
+      state.me = result.user;
+      await boot();
+    } else {
+      toast('Check your email for the sign-in link');
+    }
+  } catch (error) { authError(error); }
+});
+
 $('forgot-btn').addEventListener('click', async () => {
   const email = window.prompt('Account email');
   if (!email) return;
@@ -1256,6 +1488,7 @@ async function renderTeamsScreen() {
   const detail = selected ? await api(`/teams/${selected.id}`) : null;
   const members = selected ? await api(`/teams/${selected.id}/members`) : [];
   const agents = selected ? await api(`/teams/${selected.id}/ai-agents`).catch(() => []) : [];
+  const notifySettings = selected ? await api(`/teams/${selected.id}/notification-settings`).catch(() => ({})) : {};
   $('panel').innerHTML = `
     <div class="stack">
       <h3>Teams</h3>
@@ -1288,6 +1521,10 @@ async function renderTeamsScreen() {
           <input name="model" placeholder="Model" />
           <button type="submit">Create agent</button>
         </form>
+        <h4>Notification settings</h4>
+        <div class="row">
+          ${[['email', 'Email'], ['push', 'Web Push'], ['slack', 'Slack'], ['discord', 'Discord'], ['telegram', 'Telegram']].map(([channel, label]) => `<label class="row"><input type="checkbox" data-team-notify="${channel}" ${notifySettings[channel] && notifySettings[channel].enabled ? 'checked' : ''} /> <span>${label}</span></label>`).join('')}
+        </div>
       </div>` : ''}
     </div>`;
   $('panel').querySelectorAll('button[data-team]').forEach((b) => b.addEventListener('click', () => {
@@ -1335,6 +1572,12 @@ async function renderTeamsScreen() {
     try {
       await api(`/teams/${detail.id}/ai-agents/${b.dataset.delAgent}`, { method: 'DELETE' });
       await renderTeamsScreen();
+    } catch (error) { toast(error.message); }
+  }));
+  $('panel').querySelectorAll('input[data-team-notify]').forEach((el) => el.addEventListener('change', async () => {
+    try {
+      await api(`/teams/${detail.id}/notification-settings`, { method: 'PATCH', json: { [el.dataset.teamNotify]: { enabled: el.checked } } });
+      toast('Notification settings saved');
     } catch (error) { toast(error.message); }
   }));
 }
@@ -1410,13 +1653,55 @@ async function renderGitScreen() {
   }
 }
 
+const NOTIFY_CHANNELS = [
+  ['email', 'Email'],
+  ['push', 'Web Push'],
+  ['slack', 'Slack'],
+  ['discord', 'Discord'],
+  ['telegram', 'Telegram'],
+];
+const NOTIFY_EVENTS = [
+  ['assigned', 'Assigned'],
+  ['mentioned', 'Mentioned'],
+  ['commented', 'Commented'],
+  ['state_changed', 'State changed'],
+  ['reacted', 'Reacted'],
+];
+
+function notifyMatrixHtml(defaults, prefix) {
+  return NOTIFY_CHANNELS.map(([channel, label]) => `
+    <div class="asset-row">
+      <strong>${esc(label)}</strong>
+      <span class="row">
+        ${NOTIFY_EVENTS.map(([event, eventLabel]) => `<label class="row"><input type="checkbox" data-notify-channel="${channel}" data-notify-event="${event}" data-notify-prefix="${prefix}" ${defaults && defaults[`${channel}Events`] && defaults[`${channel}Events`][event] ? 'checked' : ''} /> <span>${esc(eventLabel)}</span></label>`).join('')}
+      </span>
+    </div>`).join('');
+}
+
+function readNotifyMatrix(prefix) {
+  const result = {};
+  for (const [channel] of NOTIFY_CHANNELS) {
+    const events = {};
+    for (const [event] of NOTIFY_EVENTS) events[event] = false;
+    result[`${channel}Events`] = events;
+  }
+  document.querySelectorAll(`input[data-notify-prefix="${prefix}"]`).forEach((el) => {
+    const key = `${el.dataset.notifyChannel}Events`;
+    if (!result[key]) result[key] = {};
+    result[key][el.dataset.notifyEvent] = el.checked;
+  });
+  return result;
+}
+
 async function renderAccountScreen() {
-  const [me, prefs, keys, passkeys, push] = await Promise.all([
+  const [me, prefs, keys, passkeys, push, connected, notifyPrefs] = await Promise.all([
     api('/me'),
     api('/account/preferences'),
     api('/account/api-keys'),
     api('/account/passkeys'),
     api('/push/config').catch(() => ({ enabled: false })),
+    api('/account/connected-apps').catch(() => []),
+    api('/account/notification-preferences').catch(() => ({ defaults: {}, projects: {} })),
   ]);
   $('panel').innerHTML = `
     <div class="stack">
@@ -1446,6 +1731,14 @@ async function renderAccountScreen() {
       <h4>Web Push</h4>
       <p class="muted">${push.enabled ? 'Web Push is configured for this instance.' : 'Web Push is not configured.'}</p>
       ${push.enabled ? '<button id="push-enable-btn" type="button">Enable push on this device</button>' : ''}
+      <h4>Notification preferences</h4>
+      <p class="muted">Choose which issue events reach you on each channel. These are your defaults; project-level overrides are available through the API.</p>
+      <div class="stack compact" id="notify-prefs">${notifyMatrixHtml(notifyPrefs.defaults || {}, 'account')}</div>
+      <div class="row"><button id="notify-prefs-save" type="button">Save notification preferences</button></div>
+      <h4>Connected applications</h4>
+      <div class="stack compact">
+        ${(connected || []).map((c) => `<div class="asset-row"><span>${esc(c.name)} · connected ${esc(formatDate(c.connectedAt))}${c.lastUsedAt ? ` · last used ${esc(formatDate(c.lastUsedAt))}` : ''}</span><button type="button" class="danger" data-del-connected="${esc(c.clientId)}">Disconnect</button></div>`).join('') || '<p class="muted">No connected applications.</p>'}
+      </div>
     </div>`;
   const verifyBtn = $('verify-email-btn');
   if (verifyBtn) verifyBtn.addEventListener('click', async () => {
@@ -1477,6 +1770,19 @@ async function renderAccountScreen() {
     if (!window.confirm('Revoke this API key?')) return;
     try {
       await api(`/account/api-keys/${encodeURIComponent(b.dataset.delKey)}`, { method: 'DELETE' });
+      await renderAccountScreen();
+    } catch (error) { toast(error.message); }
+  }));
+  $('notify-prefs-save').addEventListener('click', async () => {
+    try {
+      await api('/account/notification-preferences', { method: 'PATCH', json: { defaults: readNotifyMatrix('account') } });
+      toast('Notification preferences saved');
+    } catch (error) { toast(error.message); }
+  });
+  $('panel').querySelectorAll('button[data-del-connected]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Disconnect this application? Its tokens stop working at once.')) return;
+    try {
+      await api(`/account/connected-apps/${encodeURIComponent(b.dataset.delConnected)}`, { method: 'DELETE' });
       await renderAccountScreen();
     } catch (error) { toast(error.message); }
   }));
@@ -1512,11 +1818,24 @@ async function renderOwnerScreen() {
     $('panel').innerHTML = '<p class="error">Only the instance owner can manage tenants.</p>';
     return;
   }
-  const data = await api('/admin/tenants');
+  const [data, stats, userData] = await Promise.all([
+    api('/admin/tenants'),
+    api('/god/stats').catch(() => ({})),
+    api('/god/users?limit=100').catch(() => ({ users: [], total: 0 })),
+  ]);
   const tenants = data.tenants || [];
+  const users = userData.users || [];
   $('panel').innerHTML = `
     <div class="stack">
       <h3>Instance owner</h3>
+      <div class="row">
+        ${['users', 'workspaces', 'teams', 'projects', 'issues', 'documents', 'agents'].map((k) => `<span class="muted">${k}: <strong>${Number(stats[k] || 0)}</strong></span>`).join('')}
+      </div>
+      <h4>Users (${Number(userData.total || users.length)})</h4>
+      <div class="stack compact">
+        ${users.map((u) => `<div class="asset-row"><span>${esc(u.name)} · ${esc(u.email)}${u.deactivated ? ' · deactivated' : ''}</span><span class="row"><select data-god-role="${esc(u.id)}"><option value="user" ${u.role === 'user' ? 'selected' : ''}>user</option><option value="god" ${u.role === 'god' ? 'selected' : ''}>god</option></select><button type="button" data-god-deactivate="${esc(u.id)}" data-deactivated="${u.deactivated ? '1' : '0'}">${u.deactivated ? 'Reactivate' : 'Deactivate'}</button><button type="button" class="danger" data-god-delete="${esc(u.id)}">Delete</button></span></div>`).join('') || '<p class="muted">No users.</p>'}
+      </div>
+      <h4>Tenants</h4>
       <form id="tenant-create" class="stack compact">
         <div class="row">
           <input name="id" placeholder="Tenant id (lowercase)" required maxlength="40" />
@@ -1554,6 +1873,27 @@ async function renderOwnerScreen() {
     if (!window.confirm('Delete this tenant? This cannot be undone.')) return;
     try {
       await api(`/admin/tenants/${encodeURIComponent(b.dataset.delTenant)}`, { method: 'DELETE' });
+      await renderOwnerScreen();
+    } catch (error) { toast(error.message); }
+  }));
+  $('panel').querySelectorAll('select[data-god-role]').forEach((sel) => sel.addEventListener('change', async () => {
+    try {
+      await api(`/god/users/${encodeURIComponent(sel.dataset.godRole)}`, { method: 'PATCH', json: { role: sel.value } });
+      toast('User role updated');
+    } catch (error) { toast(error.message); await renderOwnerScreen(); }
+  }));
+  $('panel').querySelectorAll('button[data-god-deactivate]').forEach((b) => b.addEventListener('click', async () => {
+    const deactivated = b.dataset.deactivated === '1';
+    if (!deactivated && !window.confirm('Deactivate this user? Their sessions end at once.')) return;
+    try {
+      await api(`/god/users/${encodeURIComponent(b.dataset.godDeactivate)}`, { method: 'PATCH', json: { deactivated: !deactivated } });
+      await renderOwnerScreen();
+    } catch (error) { toast(error.message); }
+  }));
+  $('panel').querySelectorAll('button[data-god-delete]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Delete this user? This cannot be undone.')) return;
+    try {
+      await api(`/god/users/${encodeURIComponent(b.dataset.godDelete)}`, { method: 'DELETE' });
       await renderOwnerScreen();
     } catch (error) { toast(error.message); }
   }));
@@ -1662,5 +2002,14 @@ async function renderChatScreen() {
     setAuthTab('signin');
   }
   renderOAuthButtons(config);
+  const params = new URLSearchParams(window.location.search);
+  if (window.location.pathname === '/magic-link' && params.get('token')) {
+    try {
+      await api(`/api/auth/magic-link/verify?token=${encodeURIComponent(params.get('token'))}`);
+      window.history.replaceState({}, '', '/');
+    } catch (error) {
+      authError(error);
+    }
+  }
   await boot();
 })();

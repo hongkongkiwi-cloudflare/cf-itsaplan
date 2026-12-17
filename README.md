@@ -122,6 +122,11 @@ See [docs/multi-tenant.md](docs/multi-tenant.md) for details.
   or `Authorization: Bearer`.
 - Email verification and reset use single-use hashed tokens in `email_token`.
   `AUTH_DEV_TOKENS=true` returns tokens while no email API is configured.
+- Magic-link sign-in: `POST /api/auth/magic-link` sends a single-use link (15
+  minutes, hashed in `magic_link`); `GET|POST /api/auth/magic-link/verify`
+  signs in and creates the account when it does not exist yet. With
+  `AUTH_DEV_TOKENS=true` and no email provider the response carries
+  `magicLinkToken`.
 - Google and generic OIDC sign-in use the authorization code flow; the callback
   is `<origin>/api/auth/oauth/<provider>/callback`.
 - WebAuthn passkeys (`ES256`) register via `POST /api/auth/passkey/register/*`
@@ -178,6 +183,10 @@ the same jobs on demand for the instance owner. Each run does:
   note boards, checklists, work logs, custom fields, templates, boards,
   dashboards, analytics, favorites, notifications
 - Sync, link previews, push subscriptions, avatars, account preferences
+- Connected OAuth applications (`/account/connected-apps`), notification
+  preferences (`/account/notification-preferences`,
+  `/projects/:projectKey/notification-preferences`) and team notification
+  settings (`/teams/:id/notification-settings`)
 - Agent runs: `/agent-chats/claim`, `/agent-chats/invoke`,
   `/agent-chats/:id/heartbeat|events|result`
 - Agent chat streaming: `GET /projects/:projectKey/ai-agents/:id/chat/:messageId/stream`
@@ -186,6 +195,9 @@ the same jobs on demand for the instance owner. Each run does:
 - Team integrations: `/teams/:id/integrations*`
 - MCP: `POST /mcp` (JSON-RPC, 39 tools)
 - Admin: `/admin/tenants*`
+- Instance owner: `/god/users`, `/god/users/:id` (role, deactivation,
+  deletion, email verification), `/god/stats`, `/god/roles`
+- API docs: `GET /openapi.json` (OpenAPI 3.1) and `GET /api/docs` (HTML)
 
 `projectKey` is `KEY` when unique among the caller's projects, or
 `<team>.<KEY>` where `<team>` is the team slug or numeric team id.
@@ -194,6 +206,7 @@ the same jobs on demand for the instance owner. Each run does:
 
 ```sh
 make check         # cargo check --target wasm32-unknown-unknown
+make test          # cargo test --lib (unit tests)
 make fmt           # cargo fmt --all
 make lint          # cargo clippy --target wasm32-unknown-unknown --all-targets
 make build         # worker-build --release
@@ -213,11 +226,22 @@ secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
   state-type mapping.
 - Git integrations cover GitHub and GitLab; other providers need their own
   client.
-- The embedded UI covers sign-in (password, OIDC/Google, passkey, password
-  reset), projects, board, issue drawer, documents (collaboration, assets,
-  access, lock), note boards, analytics, AI chat with streamed trace, workspaces,
-  teams, git connections, account security and owner tenant screens. It is a
-  compact single-page UI, not a full Next.js screen set.
+- The embedded UI covers sign-in (password, magic link, OIDC/Google, passkey,
+  password reset), projects, board, issue drawer, cycles, initiatives,
+  dashboards, documents (collaboration, assets, access, lock), note boards,
+  agent schedules, project members, MCP info, analytics, AI chat with streamed
+  trace, workspaces, teams (including notification settings), git connections,
+  account security (API keys, passkeys, push, notification preferences,
+  connected applications), owner tenants and owner user management. It is a
+  compact single-page UI, not the full Next.js screen set: public share pages,
+  invite landing pages, inbox layout, per-section settings pages, Discord/Slack
+  connect flows and the dashboard widget editor are not built.
+- The old `apps/bot` and `apps/worker` processes have no separate port: cron
+  triggers in this Worker run the background jobs, and agent runners talk to
+  `/agent-chats/*` and `/projects/:projectKey/ai-agents/*`. The old packages are
+  merged into the single crate (`auth`, `crypto`, `db`, `net`, `storage` as
+  modules); email template administration and the dashboard widget editor are
+  not ported.
 - Shared-database tenants see the same data. Give every additional tenant its
   own database (`binding` or `remote`).
 

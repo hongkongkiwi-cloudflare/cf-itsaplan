@@ -842,6 +842,133 @@ pub async fn reset_password(env: &Env, req: &HttpReq) -> Result<ApiResponse, Api
     Ok(ApiResponse::ok(json!({ "user": user })).header("set-cookie", &cookie))
 }
 
+// ---------- Magic link sign-in ----------
+
+pub async fn magic_link_request(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
+    #[derive(Deserialize)]
+    struct Body {
+        #[serde(default)]
+        email: String,
+    }
+    let body: Body = parse_json(&req.body)?;
+    let email = normalize_email(&body.email)?;
+    #[derive(Deserialize)]
+    struct UserRow {
+        id: String,
+        name: String,
+    }
+    let user: Option<UserRow> = first(
+        env,
+        "SELECT id, name FROM \"user\" WHERE lower(email) = lower(?) AND deactivated = 0",
+        &[email.clone().into()],
+    )
+    .await?;
+    let dev = crate::util::var(env, "AUTH_DEV_TOKENS")
+        .map(|v| v == "true")
+        .unwrap_or(false);
+    let mut token_out: Option<String> = None;
+    if let Some(user) = user {
+        let token = new_token(24)?;
+        let hash = sha256_hex(token.as_bytes());
+        run(
+            env,
+            "INSERT INTO magic_link (token_hash, email, expires_at) VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+15 minutes'))",
+            &[hash.into(), email.clone().into()],
+        )
+        .await?;
+        let link = format!("{}/magic-link?token={token}", base_url(env, &req.origin));
+        let text = format!(
+            "Hello {},\n\nSign in to It's a Plan: {link}\n\nThe link expires in 15 minutes and works once.",
+            user.name
+        );
+        let sent =
+            crate::handlers::push::send_email(env, &email, "Sign in to It's a Plan", &text).await;
+        if dev && !sent {
+            token_out = Some(token);
+        }
+    }
+    let mut payload = json!({ "ok": true });
+    if let Some(token) = token_out {
+        payload["magicLinkToken"] = json!(token);
+    }
+    Ok(ApiResponse::ok(payload))
+}
+
+pub async fn magic_link_verify(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
+    let token = if let Ok(body) = parse_json::<serde_json::Value>(&req.body) {
+        body.get("token").and_then(|v| v.as_str()).map(String::from)
+    } else {
+        None
+    }
+    .or_else(|| req.query.get("token").cloned())
+    .filter(|t| !t.trim().is_empty())
+    .ok_or_else(|| ApiError::bad_request("token is required"))?;
+    let hash = sha256_hex(token.trim().as_bytes());
+    #[derive(Deserialize)]
+    struct LinkRow {
+        id: i64,
+        email: String,
+    }
+    let link: Option<LinkRow> = first(
+        env,
+        "SELECT id, email FROM magic_link WHERE token_hash = ? AND used_at IS NULL AND expires_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+        &[hash.into()],
+    )
+    .await?;
+    let Some(link) = link else {
+        return Err(ApiError::bad_request(
+            "The sign-in link is invalid or expired",
+        ));
+    };
+    run(
+        env,
+        "UPDATE magic_link SET used_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+        &[link.id.into()],
+    )
+    .await?;
+    #[derive(Deserialize)]
+    struct UserIdRow {
+        id: String,
+    }
+    let existing: Option<UserIdRow> = first(
+        env,
+        "SELECT id FROM \"user\" WHERE lower(email) = lower(?) AND deactivated = 0",
+        &[link.email.clone().into()],
+    )
+    .await?;
+    let user_id = match existing {
+        Some(row) => {
+            run(
+                env,
+                "UPDATE \"user\" SET email_verified = 1, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+                &[row.id.clone().into()],
+            )
+            .await?;
+            row.id
+        }
+        None => {
+            #[derive(Deserialize)]
+            struct CountRow {
+                n: i64,
+            }
+            let count: i64 = first::<CountRow>(env, "SELECT COUNT(*) AS n FROM \"user\"", &[])
+                .await?
+                .map(|r| r.n)
+                .unwrap_or(0);
+            let role = if count == 0 { "god" } else { "user" };
+            let local = link.email.split('@').next().unwrap_or("user").to_string();
+            let username = format!("{local}-{}", &hex::encode(random_bytes(2)?)[..4]);
+            provision_account(env, &local, &link.email, &username, role, "", true, None).await?
+        }
+    };
+    let session = create_session(env, &user_id).await?;
+    let user = load_user_dto(env, &user_id)
+        .await?
+        .ok_or_else(|| ApiError::internal("magic link user missing"))?;
+    let cookie = session_cookie(&session, req.secure);
+    Ok(ApiResponse::ok(json!({ "user": user })).header("set-cookie", &cookie))
+}
+
 // ---------- OIDC / Google sign-in ----------
 
 struct OidcConfig {
