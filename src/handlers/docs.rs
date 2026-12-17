@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
-use worker::Env;
+use worker::wasm_bindgen::JsValue;
+use worker::{Env, Fetch, Headers, Method, Request, RequestInit};
 
 use crate::access::{
     accessible_projects, project_access_by_id, require_workspace, team_by_id, team_role,
@@ -9,8 +10,8 @@ use crate::access::{
 use crate::auth::AuthUser;
 use crate::error::ApiError;
 use crate::util::{
-    all, changes, first, insert, parse_id, parse_json, query_i64, require_optional_text,
-    require_text, run, ApiResponse,
+    all, bucket, changes, first, insert, new_token, parse_id, parse_json, query_i64,
+    require_optional_text, require_text, run, ApiResponse,
 };
 use crate::HttpReq;
 
@@ -36,6 +37,9 @@ struct DocRow {
     content: String,
     revision: i64,
     archived_at: Option<String>,
+    is_private: i64,
+    owner_user_id: Option<String>,
+    is_locked: i64,
     created_by_user_id: Option<String>,
     updated_by_user_id: Option<String>,
     created_at: String,
@@ -55,6 +59,10 @@ fn doc_json(r: &DocRow) -> Value {
         "revision": r.revision,
         "archived": r.archived_at.is_some(),
         "archivedAt": r.archived_at,
+        "isPrivate": r.is_private != 0,
+        "ownerUserId": r.owner_user_id,
+        "isLocked": r.is_locked != 0,
+        "visibility": if r.is_private != 0 { "private" } else { "public" },
         "createdByUserId": r.created_by_user_id,
         "updatedByUserId": r.updated_by_user_id,
         "createdAt": r.created_at,
@@ -62,7 +70,7 @@ fn doc_json(r: &DocRow) -> Value {
     })
 }
 
-const DOC_COLS: &str = "id, project_id, team_id, workspace_id, parent_id, title, icon, content, revision, archived_at, created_by_user_id, updated_by_user_id, created_at, updated_at";
+const DOC_COLS: &str = "id, project_id, team_id, workspace_id, parent_id, title, icon, content, revision, archived_at, is_private, owner_user_id, is_locked, created_by_user_id, updated_by_user_id, created_at, updated_at";
 
 async fn load_doc(env: &Env, id: i64) -> Result<Option<DocRow>, ApiError> {
     let sql = format!("SELECT {DOC_COLS} FROM document WHERE id = ?");
@@ -76,6 +84,25 @@ enum DocAccess {
 }
 
 async fn doc_access(env: &Env, user: &AuthUser, doc: &DocRow) -> Result<DocAccess, ApiError> {
+    if doc.is_private != 0 && user.role != "god" {
+        let is_owner = doc.owner_user_id.as_deref() == Some(user.id.as_str())
+            || doc.created_by_user_id.as_deref() == Some(user.id.as_str());
+        if !is_owner {
+            #[derive(Deserialize)]
+            struct MemberRow {
+                user_id: String,
+            }
+            let member: Option<MemberRow> = first(
+                env,
+                "SELECT user_id FROM document_member WHERE document_id = ? AND user_id = ?",
+                &[doc.id.into(), user.id.clone().into()],
+            )
+            .await?;
+            if member.is_none() {
+                return Err(ApiError::not_found("Document"));
+            }
+        }
+    }
     if let Some(project_id) = doc.project_id {
         let access = project_access_by_id(env, user, project_id).await?;
         access.require("documents", "read")?;
@@ -128,13 +155,20 @@ async fn require_doc(env: &Env, user: &AuthUser, id: i64) -> Result<(DocRow, Doc
 
 pub async fn list_project_documents(
     env: &Env,
+    user: &AuthUser,
     access: &ProjectAccess,
 ) -> Result<ApiResponse, ApiError> {
     access.require("documents", "read")?;
     let docs: Vec<DocRow> = all(
         env,
-        &format!("SELECT {DOC_COLS} FROM document WHERE project_id = ? AND archived_at IS NULL ORDER BY updated_at DESC, id DESC"),
-        &[access.project.id.into()],
+        &format!("SELECT {DOC_COLS} FROM document WHERE project_id = ? AND archived_at IS NULL AND (is_private = 0 OR owner_user_id = ? OR created_by_user_id = ? OR ? = 'god' OR EXISTS (SELECT 1 FROM document_member dm WHERE dm.document_id = document.id AND dm.user_id = ?)) ORDER BY updated_at DESC, id DESC"),
+        &[
+            access.project.id.into(),
+            user.id.clone().into(),
+            user.id.clone().into(),
+            user.role.clone().into(),
+            user.id.clone().into(),
+        ],
     )
     .await?;
     Ok(ApiResponse::ok(
@@ -162,13 +196,14 @@ pub async fn create_project_document(
     let parent_id = body.get("parentId").and_then(|v| v.as_i64());
     let id = insert(
         env,
-        "INSERT INTO document (project_id, parent_id, title, icon, content, created_by_user_id, updated_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO document (project_id, parent_id, title, icon, content, owner_user_id, created_by_user_id, updated_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         &[
             access.project.id.into(),
             parent_id.into(),
             title.clone().into(),
             text_field(&body, "icon").into(),
             content.into(),
+            user.id.clone().into(),
             user.id.clone().into(),
             user.id.clone().into(),
         ],
@@ -199,7 +234,7 @@ async fn create_scoped_document(
         .unwrap_or_default();
     let id = insert(
         env,
-        "INSERT INTO document (project_id, team_id, workspace_id, parent_id, title, content, created_by_user_id, updated_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO document (project_id, team_id, workspace_id, parent_id, title, content, owner_user_id, created_by_user_id, updated_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         &[
             project_id.into(),
             team_id.into(),
@@ -207,6 +242,7 @@ async fn create_scoped_document(
             body.get("parentId").and_then(|v| v.as_i64()).into(),
             title.into(),
             content.into(),
+            user.id.clone().into(),
             user.id.clone().into(),
             user.id.clone().into(),
         ],
@@ -234,8 +270,17 @@ pub async fn list_workspace_documents(
     let like = format!("%{}%", query.trim());
     let docs: Vec<DocRow> = all(
         env,
-        &format!("SELECT {DOC_COLS} FROM document WHERE workspace_id = ? AND archived_at IS NULL AND (? = '%%' OR title LIKE ? OR content LIKE ?) ORDER BY updated_at DESC, id DESC"),
-        &[workspace_id.into(), like.clone().into(), like.clone().into(), like.into()],
+        &format!("SELECT {DOC_COLS} FROM document WHERE workspace_id = ? AND archived_at IS NULL AND (is_private = 0 OR owner_user_id = ? OR created_by_user_id = ? OR ? = 'god' OR EXISTS (SELECT 1 FROM document_member dm WHERE dm.document_id = document.id AND dm.user_id = ?)) AND (? = '%%' OR title LIKE ? OR content LIKE ?) ORDER BY updated_at DESC, id DESC"),
+        &[
+            workspace_id.into(),
+            user.id.clone().into(),
+            user.id.clone().into(),
+            user.role.clone().into(),
+            user.id.clone().into(),
+            like.clone().into(),
+            like.clone().into(),
+            like.into(),
+        ],
     )
     .await?;
     Ok(ApiResponse::ok(
@@ -268,8 +313,14 @@ pub async fn list_team_documents(
     }
     let docs: Vec<DocRow> = all(
         env,
-        &format!("SELECT {DOC_COLS} FROM document WHERE team_id = ? AND archived_at IS NULL ORDER BY updated_at DESC, id DESC"),
-        &[team_id.into()],
+        &format!("SELECT {DOC_COLS} FROM document WHERE team_id = ? AND archived_at IS NULL AND (is_private = 0 OR owner_user_id = ? OR created_by_user_id = ? OR ? = 'god' OR EXISTS (SELECT 1 FROM document_member dm WHERE dm.document_id = document.id AND dm.user_id = ?)) ORDER BY updated_at DESC, id DESC"),
+        &[
+            team_id.into(),
+            user.id.clone().into(),
+            user.id.clone().into(),
+            user.role.clone().into(),
+            user.id.clone().into(),
+        ],
     )
     .await?;
     Ok(ApiResponse::ok(
@@ -298,7 +349,9 @@ pub async fn create_team_document(
 
 pub async fn get_document(env: &Env, user: &AuthUser, id: i64) -> Result<ApiResponse, ApiError> {
     let (doc, _) = require_doc(env, user, id).await?;
-    Ok(ApiResponse::ok(doc_json(&doc)))
+    let mut value = doc_json(&doc);
+    value["memberIds"] = json!(doc_member_ids(env, id).await?);
+    Ok(ApiResponse::ok(value))
 }
 
 pub async fn update_document(
@@ -309,6 +362,9 @@ pub async fn update_document(
 ) -> Result<ApiResponse, ApiError> {
     let (doc, access) = require_doc(env, user, id).await?;
     can_write_doc(&access)?;
+    if doc.is_locked != 0 {
+        return Err(ApiError::conflict("This document is locked"));
+    }
     let body = body_json(req)?;
     let title = match text_field(&body, "title") {
         Some(t) => require_text("title", &t, 1, 200)?,
@@ -335,6 +391,7 @@ pub async fn update_document(
         )
         .await?;
     }
+    let changed = content != doc.content || title != doc.title;
     let revision = if content != doc.content {
         doc.revision + 1
     } else {
@@ -346,6 +403,20 @@ pub async fn update_document(
         &[title.into(), icon.into(), content.into(), parent_id.into(), revision.into(), user.id.clone().into(), id.into()],
     )
     .await?;
+    if changed {
+        run(
+            env,
+            "DELETE FROM document_collab WHERE document_id = ?",
+            &[id.into()],
+        )
+        .await?;
+        run(
+            env,
+            "DELETE FROM document_step WHERE document_id = ?",
+            &[id.into()],
+        )
+        .await?;
+    }
     let updated = load_doc(env, id)
         .await?
         .ok_or_else(|| ApiError::not_found("Document"))?;
@@ -414,7 +485,7 @@ pub async fn duplicate_document(
     can_write_doc(&access)?;
     let new_id = insert(
         env,
-        "INSERT INTO document (project_id, team_id, workspace_id, parent_id, title, icon, content, created_by_user_id, updated_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO document (project_id, team_id, workspace_id, parent_id, title, icon, content, owner_user_id, created_by_user_id, updated_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         &[
             doc.project_id.into(),
             doc.team_id.into(),
@@ -423,6 +494,7 @@ pub async fn duplicate_document(
             format!("{} (copy)", doc.title).into(),
             doc.icon.into(),
             doc.content.into(),
+            user.id.clone().into(),
             user.id.clone().into(),
             user.id.clone().into(),
         ],
@@ -494,6 +566,9 @@ pub async fn restore_document_revision(
 ) -> Result<ApiResponse, ApiError> {
     let (doc, access) = require_doc(env, user, id).await?;
     can_write_doc(&access)?;
+    if doc.is_locked != 0 {
+        return Err(ApiError::conflict("This document is locked"));
+    }
     #[derive(Deserialize)]
     struct Row {
         title: String,
@@ -975,6 +1050,801 @@ pub async fn delete_note_board(
         return Err(ApiError::not_found("Note board"));
     }
     Ok(ApiResponse::no_content())
+}
+
+fn can_manage_doc(doc: &DocRow, user: &AuthUser, access: &DocAccess) -> bool {
+    if user.role == "god" {
+        return true;
+    }
+    if doc.owner_user_id.as_deref() == Some(user.id.as_str())
+        || doc.created_by_user_id.as_deref() == Some(user.id.as_str())
+    {
+        return true;
+    }
+    match access {
+        DocAccess::Project(a) => a.is_owner,
+        DocAccess::Team { write: true } | DocAccess::Workspace { write: true } => true,
+        _ => false,
+    }
+}
+
+async fn can_share_doc_with(env: &Env, doc: &DocRow, user_id: &str) -> bool {
+    #[derive(Deserialize)]
+    struct IdRow {
+        id: String,
+    }
+    let exists: Option<IdRow> = match first(
+        env,
+        "SELECT id FROM \"user\" WHERE id = ?",
+        &[user_id.into()],
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    if exists.is_none() {
+        return false;
+    }
+    if let Some(pid) = doc.project_id {
+        let row: Result<Option<IdRow>, _> = first(
+            env,
+            "SELECT user_id AS id FROM project_member WHERE project_id = ? AND user_id = ?",
+            &[pid.into(), user_id.into()],
+        )
+        .await;
+        return matches!(row, Ok(Some(_)));
+    }
+    if let Some(tid) = doc.team_id {
+        let row: Result<Option<IdRow>, _> = first(
+            env,
+            "SELECT user_id AS id FROM team_member WHERE team_id = ? AND user_id = ? UNION SELECT user_id AS id FROM workspace_manager WHERE workspace_id = (SELECT workspace_id FROM team WHERE id = ?) AND user_id = ? LIMIT 1",
+            &[tid.into(), user_id.into(), tid.into(), user_id.into()],
+        )
+        .await;
+        return matches!(row, Ok(Some(_)));
+    }
+    if let Some(wid) = doc.workspace_id {
+        let row: Result<Option<IdRow>, _> = first(
+            env,
+            "SELECT user_id AS id FROM workspace_manager WHERE workspace_id = ? AND user_id = ? UNION SELECT tm.user_id AS id FROM team_member tm JOIN team t ON t.id = tm.team_id WHERE t.workspace_id = ? AND tm.user_id = ? LIMIT 1",
+            &[wid.into(), user_id.into(), wid.into(), user_id.into()],
+        )
+        .await;
+        return matches!(row, Ok(Some(_)));
+    }
+    false
+}
+
+async fn doc_member_ids(env: &Env, doc_id: i64) -> Result<Vec<String>, ApiError> {
+    #[derive(Deserialize)]
+    struct Row {
+        user_id: String,
+    }
+    let rows: Vec<Row> = all(
+        env,
+        "SELECT user_id FROM document_member WHERE document_id = ? ORDER BY user_id",
+        &[doc_id.into()],
+    )
+    .await?;
+    Ok(rows.into_iter().map(|r| r.user_id).collect())
+}
+
+pub async fn set_document_access(
+    env: &Env,
+    user: &AuthUser,
+    id: i64,
+    req: &HttpReq,
+) -> Result<ApiResponse, ApiError> {
+    let (doc, access) = require_doc(env, user, id).await?;
+    if !can_manage_doc(&doc, user, &access) {
+        return Err(ApiError::forbidden(
+            "Only the document owner or a space owner can change access",
+        ));
+    }
+    let body = body_json(req)?;
+    let is_private = body
+        .get("isPrivate")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(doc.is_private != 0);
+    let requested: Option<Vec<String>> = body.get("memberIds").and_then(|v| {
+        v.as_array().map(|items| {
+            items
+                .iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+    });
+    let current = doc_member_ids(env, id).await?;
+    let requested = requested.unwrap_or(current);
+    if !is_private && !requested.is_empty() {
+        return Err(ApiError::bad_request(
+            "Only a private document can be shared with chosen members",
+        ));
+    }
+    let owner_id = doc
+        .owner_user_id
+        .clone()
+        .or_else(|| doc.created_by_user_id.clone())
+        .unwrap_or_else(|| user.id.clone());
+    let mut member_ids: Vec<String> = Vec::new();
+    for member_id in requested {
+        if member_id == owner_id || member_ids.contains(&member_id) {
+            continue;
+        }
+        if can_share_doc_with(env, &doc, &member_id).await {
+            member_ids.push(member_id);
+        }
+    }
+    run(
+        env,
+        "DELETE FROM document_member WHERE document_id = ?",
+        &[id.into()],
+    )
+    .await?;
+    for member_id in &member_ids {
+        run(
+            env,
+            "INSERT OR IGNORE INTO document_member (document_id, user_id) VALUES (?, ?)",
+            &[id.into(), member_id.clone().into()],
+        )
+        .await?;
+    }
+    let changed = (doc.is_private != 0) != is_private;
+    run(
+        env,
+        "UPDATE document SET is_private = ?, owner_user_id = ?, revision = revision + ?, updated_by_user_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+        &[
+            (if is_private { 1 } else { 0 }).into(),
+            owner_id.into(),
+            (if changed { 1 } else { 0 }).into(),
+            user.id.clone().into(),
+            id.into(),
+        ],
+    )
+    .await?;
+    let updated = load_doc(env, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Document"))?;
+    let mut value = doc_json(&updated);
+    value["memberIds"] = json!(member_ids);
+    Ok(ApiResponse::ok(value))
+}
+
+pub async fn document_access_candidates(
+    env: &Env,
+    user: &AuthUser,
+    id: i64,
+) -> Result<ApiResponse, ApiError> {
+    let (doc, _) = require_doc(env, user, id).await?;
+    #[derive(Deserialize)]
+    struct Row {
+        id: String,
+        name: String,
+        email: String,
+        image: Option<String>,
+    }
+    let rows: Vec<Row> = if let Some(pid) = doc.project_id {
+        all(
+            env,
+            "SELECT u.id, u.name, u.email, u.image FROM project_member pm JOIN \"user\" u ON u.id = pm.user_id WHERE pm.project_id = ? ORDER BY u.name",
+            &[pid.into()],
+        )
+        .await?
+    } else if let Some(tid) = doc.team_id {
+        all(
+            env,
+            "SELECT DISTINCT u.id, u.name, u.email, u.image FROM \"user\" u WHERE u.id IN (SELECT user_id FROM team_member WHERE team_id = ?) OR u.id IN (SELECT user_id FROM workspace_manager WHERE workspace_id = (SELECT workspace_id FROM team WHERE id = ?)) ORDER BY u.name",
+            &[tid.into(), tid.into()],
+        )
+        .await?
+    } else if let Some(wid) = doc.workspace_id {
+        all(
+            env,
+            "SELECT DISTINCT u.id, u.name, u.email, u.image FROM \"user\" u WHERE u.id IN (SELECT user_id FROM workspace_manager WHERE workspace_id = ?) OR u.id IN (SELECT tm.user_id FROM team_member tm JOIN team t ON t.id = tm.team_id WHERE t.workspace_id = ?) ORDER BY u.name",
+            &[wid.into(), wid.into()],
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+    let owner = doc
+        .owner_user_id
+        .clone()
+        .or_else(|| doc.created_by_user_id.clone());
+    Ok(ApiResponse::ok(
+        rows.into_iter()
+            .filter(|r| Some(&r.id) != owner.as_ref())
+            .map(|r| json!({ "userId": r.id, "name": r.name, "email": r.email, "image": r.image }))
+            .collect::<Vec<_>>(),
+    ))
+}
+
+pub async fn set_document_locked(
+    env: &Env,
+    user: &AuthUser,
+    id: i64,
+    req: &HttpReq,
+    locked: bool,
+) -> Result<ApiResponse, ApiError> {
+    let (doc, access) = require_doc(env, user, id).await?;
+    if !can_manage_doc(&doc, user, &access) {
+        can_write_doc(&access)?;
+    }
+    let body = if req.body.is_empty() {
+        json!({})
+    } else {
+        body_json(req)?
+    };
+    if let Some(version) = body.get("version").and_then(|v| v.as_i64()) {
+        if version != doc.revision {
+            return Err(ApiError::conflict(
+                "The document was changed by someone else",
+            ));
+        }
+    }
+    run(
+        env,
+        "UPDATE document SET is_locked = ?, revision = revision + 1, updated_by_user_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+        &[(if locked { 1 } else { 0 }).into(), user.id.clone().into(), id.into()],
+    )
+    .await?;
+    let updated = load_doc(env, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Document"))?;
+    Ok(ApiResponse::ok(doc_json(&updated)))
+}
+
+// ---------- Realtime collaboration ----------
+
+#[derive(Deserialize)]
+struct CollabRow {
+    epoch: String,
+    version: i64,
+}
+
+pub async fn open_document_session(
+    env: &Env,
+    user: &AuthUser,
+    id: i64,
+) -> Result<ApiResponse, ApiError> {
+    let (doc, access) = require_doc(env, user, id).await?;
+    can_write_doc(&access)?;
+    if doc.is_locked != 0 {
+        return Err(ApiError::conflict("This document is locked"));
+    }
+    let existing: Option<CollabRow> = first(
+        env,
+        "SELECT epoch, version FROM document_collab WHERE document_id = ?",
+        &[id.into()],
+    )
+    .await?;
+    let collab = match existing {
+        Some(row) => row,
+        None => {
+            let epoch = new_token(16)?;
+            run(
+                env,
+                "INSERT INTO document_collab (document_id, epoch, version) VALUES (?, ?, 0)",
+                &[id.into(), epoch.clone().into()],
+            )
+            .await?;
+            CollabRow { epoch, version: 0 }
+        }
+    };
+    Ok(ApiResponse::ok(json!({
+        "documentId": id,
+        "epoch": collab.epoch,
+        "version": collab.version,
+        "content": doc.content,
+        "title": doc.title,
+        "documentVersion": doc.revision,
+    })))
+}
+
+pub async fn get_document_steps(
+    env: &Env,
+    user: &AuthUser,
+    id: i64,
+    req: &HttpReq,
+) -> Result<ApiResponse, ApiError> {
+    let (doc, _) = require_doc(env, user, id).await?;
+    let epoch = req
+        .query
+        .get("epoch")
+        .cloned()
+        .ok_or_else(|| ApiError::bad_request("epoch is required"))?;
+    let version = req
+        .query
+        .get("version")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let collab: Option<CollabRow> = first(
+        env,
+        "SELECT epoch, version FROM document_collab WHERE document_id = ?",
+        &[id.into()],
+    )
+    .await?;
+    let collab = collab.ok_or_else(|| {
+        ApiError::conflict("The document was restored or replaced. Rejoin to continue.")
+    })?;
+    if collab.epoch != epoch {
+        return Err(ApiError::conflict(
+            "The document was restored or replaced. Rejoin to continue.",
+        ));
+    }
+    if version > collab.version {
+        return Err(ApiError::conflict("Invalid collaboration version"));
+    }
+    #[derive(Deserialize)]
+    struct StepRow {
+        version: i64,
+        step: String,
+        client_id: String,
+    }
+    let rows: Vec<StepRow> = all(
+        env,
+        "SELECT version, step, client_id FROM document_step WHERE document_id = ? AND version > ? ORDER BY version LIMIT 1000",
+        &[id.into(), version.into()],
+    )
+    .await?;
+    let next_version = version + rows.len() as i64;
+    let has_more = next_version < collab.version;
+    let steps: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "version": r.version,
+                "step": serde_json::from_str::<Value>(&r.step).unwrap_or(Value::Null),
+                "clientId": r.client_id,
+            })
+        })
+        .collect();
+    Ok(ApiResponse::ok(json!({
+        "epoch": epoch,
+        "version": next_version,
+        "steps": steps,
+        "hasMore": has_more,
+        "documentVersion": doc.revision,
+    })))
+}
+
+pub async fn save_document_steps(
+    env: &Env,
+    user: &AuthUser,
+    id: i64,
+    req: &HttpReq,
+) -> Result<ApiResponse, ApiError> {
+    let (doc, access) = require_doc(env, user, id).await?;
+    can_write_doc(&access)?;
+    if doc.is_locked != 0 {
+        return Err(ApiError::conflict("This document is locked"));
+    }
+    let body = body_json(req)?;
+    let epoch =
+        text_field(&body, "epoch").ok_or_else(|| ApiError::bad_request("epoch is required"))?;
+    let version = body
+        .get("version")
+        .and_then(|v| v.as_i64())
+        .ok_or_else(|| ApiError::bad_request("version is required"))?;
+    let client_id = text_field(&body, "clientId").unwrap_or_else(|| "client".into());
+    let steps = body
+        .get("steps")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if steps.len() > 1000 {
+        return Err(ApiError::bad_request("Too many steps in one save"));
+    }
+    let content = match text_field(&body, "content") {
+        Some(c) => require_optional_text("content", &Some(c), 500_000)?.unwrap_or_default(),
+        None => doc.content.clone(),
+    };
+    let title = match text_field(&body, "title") {
+        Some(t) => require_text("title", &t, 1, 200)?,
+        None => doc.title.clone(),
+    };
+    let collab: Option<CollabRow> = first(
+        env,
+        "SELECT epoch, version FROM document_collab WHERE document_id = ?",
+        &[id.into()],
+    )
+    .await?;
+    let collab = collab.ok_or_else(|| {
+        ApiError::conflict("The document was restored or replaced. Rejoin to continue.")
+    })?;
+    if collab.epoch != epoch || collab.version != version {
+        return Err(ApiError::conflict(
+            "The document changed since the last version. Rejoin to continue.",
+        ));
+    }
+    let mut next_version = collab.version;
+    for step in &steps {
+        next_version += 1;
+        run(
+            env,
+            "INSERT INTO document_step (document_id, version, client_id, step) VALUES (?, ?, ?, ?)",
+            &[
+                id.into(),
+                next_version.into(),
+                client_id.clone().into(),
+                step.to_string().into(),
+            ],
+        )
+        .await?;
+    }
+    run(
+        env,
+        "UPDATE document_collab SET version = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE document_id = ?",
+        &[next_version.into(), id.into()],
+    )
+    .await?;
+    let content_changed = content != doc.content || title != doc.title;
+    if content_changed {
+        run(
+            env,
+            "INSERT INTO document_revision (document_id, title, content, author_user_id) VALUES (?, ?, ?, ?)",
+            &[
+                id.into(),
+                doc.title.clone().into(),
+                doc.content.clone().into(),
+                user.id.clone().into(),
+            ],
+        )
+        .await?;
+    }
+    run(
+        env,
+        "UPDATE document SET title = ?, content = ?, revision = revision + ?, updated_by_user_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+        &[
+            title.into(),
+            content.into(),
+            (if content_changed { 1 } else { 0 }).into(),
+            user.id.clone().into(),
+            id.into(),
+        ],
+    )
+    .await?;
+    let updated = load_doc(env, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Document"))?;
+    Ok(ApiResponse::ok(json!({
+        "documentId": id,
+        "epoch": epoch,
+        "version": next_version,
+        "documentVersion": updated.revision,
+        "updatedAt": updated.updated_at,
+    })))
+}
+
+// ---------- Document assets ----------
+
+#[derive(Deserialize)]
+struct AssetRow {
+    public_id: String,
+    name: String,
+    content_type: String,
+    size: i64,
+    r2_key: String,
+    uploaded_by_user_id: Option<String>,
+    created_at: String,
+}
+
+fn asset_json(document_id: i64, r: &AssetRow) -> Value {
+    json!({
+        "id": r.public_id,
+        "publicId": r.public_id,
+        "documentId": document_id,
+        "name": r.name,
+        "contentType": r.content_type,
+        "size": r.size,
+        "url": format!("/documents/{document_id}/assets/{}/raw", r.public_id),
+        "uploadedByUserId": r.uploaded_by_user_id,
+        "createdAt": r.created_at,
+    })
+}
+
+pub async fn list_document_assets(
+    env: &Env,
+    user: &AuthUser,
+    id: i64,
+) -> Result<ApiResponse, ApiError> {
+    require_doc(env, user, id).await?;
+    let rows: Vec<AssetRow> = all(
+        env,
+        "SELECT public_id, name, content_type, size, r2_key, uploaded_by_user_id, created_at FROM document_asset WHERE document_id = ? ORDER BY id",
+        &[id.into()],
+    )
+    .await?;
+    Ok(ApiResponse::ok(
+        rows.iter().map(|r| asset_json(id, r)).collect::<Vec<_>>(),
+    ))
+}
+
+async fn store_document_asset(
+    env: &Env,
+    user: &AuthUser,
+    doc_id: i64,
+    name: &str,
+    content_type: &str,
+    bytes: Vec<u8>,
+) -> Result<Value, ApiError> {
+    const MAX_BYTES: usize = 10 * 1024 * 1024;
+    if bytes.is_empty() {
+        return Err(ApiError::bad_request("File is empty"));
+    }
+    if bytes.len() > MAX_BYTES {
+        return Err(ApiError::bad_request("Assets are limited to 10 MB"));
+    }
+    let name = name.trim();
+    let name = if name.is_empty() { "file" } else { name };
+    if name.chars().count() > 200 {
+        return Err(ApiError::bad_request("\"name\" is too long"));
+    }
+    let public_id = new_token(16)?;
+    let r2_key = format!("documents/{doc_id}/{public_id}");
+    let bucket = bucket(env)?;
+    bucket
+        .put(r2_key.clone(), bytes.clone())
+        .execute()
+        .await
+        .map_err(|e| ApiError::internal(format!("R2 put: {e}")))?;
+    let content_type = if content_type.trim().is_empty() {
+        "application/octet-stream"
+    } else {
+        content_type.trim()
+    };
+    run(
+        env,
+        "INSERT INTO document_asset (public_id, document_id, name, content_type, size, r2_key, uploaded_by_user_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        &[
+            public_id.clone().into(),
+            doc_id.into(),
+            name.into(),
+            content_type.into(),
+            (bytes.len() as i64).into(),
+            r2_key.into(),
+            user.id.clone().into(),
+        ],
+    )
+    .await?;
+    let row: AssetRow = first(
+        env,
+        "SELECT public_id, name, content_type, size, r2_key, uploaded_by_user_id, created_at FROM document_asset WHERE public_id = ?",
+        &[public_id.into()],
+    )
+    .await?
+    .ok_or_else(|| ApiError::internal("document asset missing"))?;
+    Ok(asset_json(doc_id, &row))
+}
+
+pub async fn upload_document_asset(
+    env: &Env,
+    user: &AuthUser,
+    id: i64,
+    req: &HttpReq,
+) -> Result<ApiResponse, ApiError> {
+    let (doc, access) = require_doc(env, user, id).await?;
+    can_write_doc(&access)?;
+    if doc.is_locked != 0 {
+        return Err(ApiError::conflict("This document is locked"));
+    }
+    let name = req
+        .query
+        .get("name")
+        .cloned()
+        .unwrap_or_else(|| "file".into());
+    let content_type = req
+        .query
+        .get("contentType")
+        .cloned()
+        .unwrap_or_else(|| "application/octet-stream".into());
+    let value = store_document_asset(env, user, id, &name, &content_type, req.body.clone()).await?;
+    Ok(ApiResponse::created(value))
+}
+
+fn b64_decode(raw: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in raw.bytes() {
+        if b == b'=' || b.is_ascii_whitespace() {
+            continue;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        } as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= if bits == 0 { 0 } else { (1 << bits) - 1 };
+        }
+    }
+    Some(out)
+}
+
+pub async fn import_document_asset(
+    env: &Env,
+    user: &AuthUser,
+    id: i64,
+    req: &HttpReq,
+) -> Result<ApiResponse, ApiError> {
+    let (doc, access) = require_doc(env, user, id).await?;
+    can_write_doc(&access)?;
+    if doc.is_locked != 0 {
+        return Err(ApiError::conflict("This document is locked"));
+    }
+    let body = body_json(req)?;
+    let filename = text_field(&body, "filename")
+        .or_else(|| text_field(&body, "name"))
+        .ok_or_else(|| ApiError::bad_request("filename is required"))?;
+    let mut content_type = text_field(&body, "contentType").unwrap_or_default();
+    let bytes = if let Some(b64) = text_field(&body, "contentBase64") {
+        if b64.trim().is_empty() {
+            return Err(ApiError::bad_request("contentBase64 is empty"));
+        }
+        b64_decode(b64.trim()).ok_or_else(|| ApiError::bad_request("Invalid contentBase64"))?
+    } else if let Some(url) = text_field(&body, "url") {
+        let parsed = worker::Url::parse(&url).map_err(|_| ApiError::bad_request("Invalid URL"))?;
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            return Err(ApiError::bad_request("Invalid URL scheme"));
+        }
+        let host = parsed.host_str().unwrap_or("");
+        if host.is_empty() || crate::handlers::platform::is_private_host(host) {
+            return Err(ApiError::bad_request(
+                "Private or local addresses are not allowed",
+            ));
+        }
+        let mut headers = Headers::new();
+        let _ = headers.set("user-agent", "itsaplan-worker/0.1");
+        let mut init = RequestInit::new();
+        init.with_method(Method::Get).with_headers(headers);
+        let request = Request::new_with_init(&url, &init)
+            .map_err(|e| ApiError::bad_request(&e.to_string()))?;
+        let mut resp = Fetch::Request(request)
+            .send()
+            .await
+            .map_err(|e| ApiError::bad_request(&e.to_string()))?;
+        if !(200..300).contains(&resp.status_code()) {
+            return Err(ApiError::bad_request("Could not fetch the asset URL"));
+        }
+        if content_type.is_empty() {
+            if let Ok(Some(value)) = resp.headers().get("content-type") {
+                content_type = value;
+            }
+        }
+        resp.bytes()
+            .await
+            .map_err(|e| ApiError::bad_request(&e.to_string()))?
+    } else {
+        return Err(ApiError::bad_request("contentBase64 or url is required"));
+    };
+    let value = store_document_asset(env, user, id, &filename, &content_type, bytes).await?;
+    Ok(ApiResponse::created(value))
+}
+
+pub async fn get_document_asset_raw(
+    env: &Env,
+    user: &AuthUser,
+    id: i64,
+    public_id: &str,
+) -> Result<ApiResponse, ApiError> {
+    require_doc(env, user, id).await?;
+    let row: Option<AssetRow> = first(
+        env,
+        "SELECT public_id, name, content_type, size, r2_key, uploaded_by_user_id, created_at FROM document_asset WHERE document_id = ? AND public_id = ?",
+        &[id.into(), public_id.into()],
+    )
+    .await?;
+    let row = row.ok_or_else(|| ApiError::not_found("Document asset"))?;
+    let bucket = bucket(env)?;
+    let object = bucket
+        .get(row.r2_key.clone())
+        .execute()
+        .await
+        .map_err(|e| ApiError::internal(format!("R2 get: {e}")))?
+        .ok_or_else(|| ApiError::not_found("Document asset"))?;
+    let body = object
+        .body()
+        .ok_or_else(|| ApiError::internal("asset body missing"))?
+        .bytes()
+        .await
+        .map_err(|e| ApiError::internal(format!("R2 body: {e}")))?;
+    let inline_types = [
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "image/svg+xml",
+        "application/pdf",
+        "text/plain",
+    ];
+    let disposition = if inline_types.contains(&row.content_type.as_str()) {
+        "inline"
+    } else {
+        "attachment"
+    };
+    Ok(ApiResponse::bytes(200, &row.content_type, body)
+        .header("x-content-type-options", "nosniff")
+        .header("content-security-policy", "default-src 'none'; sandbox")
+        .header(
+            "content-disposition",
+            &format!("{disposition}; filename=\"{}\"", row.name.replace('"', "")),
+        )
+        .header("cache-control", "private, max-age=3600"))
+}
+
+pub async fn delete_document_asset(
+    env: &Env,
+    user: &AuthUser,
+    id: i64,
+    public_id: &str,
+) -> Result<ApiResponse, ApiError> {
+    let (doc, access) = require_doc(env, user, id).await?;
+    can_write_doc(&access)?;
+    if doc.is_locked != 0 {
+        return Err(ApiError::conflict("This document is locked"));
+    }
+    let row: Option<AssetRow> = first(
+        env,
+        "SELECT public_id, name, content_type, size, r2_key, uploaded_by_user_id, created_at FROM document_asset WHERE document_id = ? AND public_id = ?",
+        &[id.into(), public_id.into()],
+    )
+    .await?;
+    let row = row.ok_or_else(|| ApiError::not_found("Document asset"))?;
+    if row.uploaded_by_user_id.as_deref() != Some(user.id.as_str())
+        && !can_manage_doc(&doc, user, &access)
+    {
+        return Err(ApiError::forbidden(
+            "Only the uploader or a document owner can delete this asset",
+        ));
+    }
+    run(
+        env,
+        "DELETE FROM document_asset WHERE document_id = ? AND public_id = ?",
+        &[id.into(), public_id.into()],
+    )
+    .await?;
+    if let Ok(bucket) = bucket(env) {
+        let _ = bucket.delete(row.r2_key).await;
+    }
+    Ok(ApiResponse::no_content())
+}
+
+pub async fn view_document_asset(
+    env: &Env,
+    user: &AuthUser,
+    id: i64,
+    public_id: &str,
+) -> Result<ApiResponse, ApiError> {
+    require_doc(env, user, id).await?;
+    let row: Option<AssetRow> = first(
+        env,
+        "SELECT public_id, name, content_type, size, r2_key, uploaded_by_user_id, created_at FROM document_asset WHERE document_id = ? AND public_id = ?",
+        &[id.into(), public_id.into()],
+    )
+    .await?;
+    let row = row.ok_or_else(|| ApiError::not_found("Document asset"))?;
+    let mut value = asset_json(id, &row);
+    if row.content_type.starts_with("text/") && row.size <= 200_000 {
+        if let Ok(bucket) = bucket(env) {
+            if let Ok(Some(object)) = bucket.get(row.r2_key.clone()).execute().await {
+                if let Some(body) = object.body() {
+                    if let Ok(bytes) = body.bytes().await {
+                        value["text"] = json!(String::from_utf8_lossy(&bytes));
+                    }
+                }
+            }
+        }
+    }
+    Ok(ApiResponse::ok(value))
 }
 
 pub fn parse_doc_id(raw: &str) -> Result<i64, ApiError> {

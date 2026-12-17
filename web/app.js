@@ -9,6 +9,10 @@ const state = {
   rev: null,
   pollTimer: null,
   tab: 'board',
+  manage: null,
+  manageWorkspaceId: null,
+  manageTeamId: null,
+  docCollabTimer: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -316,6 +320,11 @@ document.querySelectorAll('#main-tabs button[data-tab]').forEach((button) => {
 
 function setTab(tab) {
   state.tab = tab;
+  state.manage = null;
+  state.manageWorkspaceId = null;
+  state.manageTeamId = null;
+  if (state.docCollabTimer) clearInterval(state.docCollabTimer);
+  state.docCollabTimer = null;
   document.querySelectorAll('#main-tabs button[data-tab]').forEach((button) => {
     button.classList.toggle('active', button.dataset.tab === tab);
   });
@@ -371,29 +380,165 @@ async function renderDocuments() {
 
 async function openDocument(id) {
   const doc = await api(`/documents/${id}`);
+  let session = null;
+  let sessionError = '';
+  if (!doc.isLocked) {
+    try {
+      session = await api(`/documents/${id}/session`, { method: 'POST' });
+    } catch (error) {
+      sessionError = error.message;
+    }
+  }
   const editor = $('doc-editor');
   editor.classList.remove('hidden');
   editor.innerHTML = `
-    <label>Title <input id="doc-title" value="${esc(doc.title)}" maxlength="200" /></label>
-    <label>Content <textarea id="doc-content" rows="12">${esc(doc.content || '')}</textarea></label>
-    <div class="row">
-      <button id="doc-save" class="primary" type="button">Save</button>
-      <button id="doc-delete" class="danger" type="button">Delete</button>
+    <div class="stack">
+      <label>Title <input id="doc-title" value="${esc(doc.title)}" maxlength="200" ${doc.isLocked ? 'disabled' : ''} /></label>
+      <label>Content <textarea id="doc-content" rows="12" ${doc.isLocked ? 'disabled' : ''}>${esc(doc.content || '')}</textarea></label>
+      <div class="row">
+        <button id="doc-save" class="primary" type="button" ${doc.isLocked ? 'disabled' : ''}>Save</button>
+        <button id="doc-lock" type="button">${doc.isLocked ? 'Unlock' : 'Lock'}</button>
+        <button id="doc-delete" class="danger" type="button">Delete</button>
+      </div>
+      <p id="doc-collab-status" class="muted">${doc.isLocked ? 'This document is locked.' : session ? `Collaboration session active (version ${session.version}).` : esc(sessionError || 'Realtime collaboration unavailable.')}</p>
+    </div>
+    <div class="stack">
+      <h4>Access</h4>
+      <label class="row"><input id="doc-private" type="checkbox" ${doc.isPrivate ? 'checked' : ''} /> <span>Private document</span></label>
+      <div id="doc-candidates" class="stack compact"></div>
+      <button id="doc-access-save" type="button">Save access</button>
+    </div>
+    <div class="stack">
+      <h4>Assets</h4>
+      <input id="doc-asset-file" type="file" />
+      <button id="doc-asset-upload" type="button" ${doc.isLocked ? 'disabled' : ''}>Upload asset</button>
+      <div class="row">
+        <input id="doc-asset-url" placeholder="Import from URL" />
+        <button id="doc-asset-import" type="button" ${doc.isLocked ? 'disabled' : ''}>Import URL</button>
+      </div>
+      <div id="doc-asset-list" class="stack compact"></div>
     </div>`;
+
+  const candidates = await api(`/documents/${id}/access-candidates`).catch(() => []);
+  const selected = new Set(doc.memberIds || []);
+  $('doc-candidates').innerHTML = candidates.length
+    ? candidates.map((c) => `<label class="row"><input type="checkbox" data-candidate="${esc(c.userId)}" ${selected.has(c.userId) ? 'checked' : ''} /> <span>${esc(c.name)} (${esc(c.email)})</span></label>`).join('')
+    : '<p class="muted">No other members available.</p>';
+
   $('doc-save').addEventListener('click', async () => {
+    const title = $('doc-title').value;
+    const content = $('doc-content').value;
     try {
-      await api(`/documents/${id}`, { method: 'PATCH', json: { title: $('doc-title').value, content: $('doc-content').value } });
+      if (session) {
+        const data = await api(`/documents/${id}/steps`, {
+          method: 'POST',
+          json: { epoch: session.epoch, version: session.version, clientId: 'web', content, title, steps: [{ type: 'replace', content, title }] },
+        });
+        session.version = data.version;
+        doc.revision = data.documentVersion;
+        $('doc-collab-status').textContent = `Saved (version ${session.version}).`;
+      } else {
+        const updated = await api(`/documents/${id}`, { method: 'PATCH', json: { title, content } });
+        if (updated && updated.revision) doc.revision = updated.revision;
+      }
       toast('Document saved');
-      await renderDocuments();
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+
+  $('doc-lock').addEventListener('click', async () => {
+    try {
+      const locked = !$('doc-lock').textContent.includes('Unlock');
+      await api(`/documents/${id}/${locked ? 'lock' : 'unlock'}`, { method: 'POST', json: { version: doc.revision } });
+      await openDocument(id);
     } catch (error) { toast(error.message); }
   });
+
   $('doc-delete').addEventListener('click', async () => {
     if (!window.confirm(`Delete ${doc.title}?`)) return;
     try {
       await api(`/documents/${id}`, { method: 'DELETE' });
+      if (state.docCollabTimer) clearInterval(state.docCollabTimer);
       await renderDocuments();
     } catch (error) { toast(error.message); }
   });
+
+  $('doc-access-save').addEventListener('click', async () => {
+    const isPrivate = $('doc-private').checked;
+    const memberIds = isPrivate
+      ? Array.from(document.querySelectorAll('#doc-candidates input[data-candidate]:checked')).map((c) => c.dataset.candidate)
+      : [];
+    try {
+      await api(`/documents/${id}/access`, { method: 'POST', json: { isPrivate, memberIds } });
+      toast('Access saved');
+      await openDocument(id);
+    } catch (error) { toast(error.message); }
+  });
+
+  async function refreshAssets() {
+    const assets = (await api(`/documents/${id}/assets`)) || [];
+    $('doc-asset-list').innerHTML = assets.length
+      ? assets.map((a) => `<div class="asset-row"><span>${esc(a.name)} <span class="muted">(${Math.ceil((a.size || 0) / 1024)} KB)</span></span><span class="row"><button type="button" data-asset-view="${esc(a.publicId)}">View</button><button type="button" class="danger" data-asset-del="${esc(a.publicId)}">Delete</button></span></div>`).join('')
+      : '<p class="muted">No assets yet.</p>';
+    $('doc-asset-list').querySelectorAll('button[data-asset-view]').forEach((b) => b.addEventListener('click', async () => {
+      try {
+        const detail = await api(`/documents/${id}/assets/${encodeURIComponent(b.dataset.assetView)}/view`);
+        if (detail.text !== undefined) window.alert(detail.text.slice(0, 4000));
+        else window.open(detail.url, '_blank', 'noopener');
+      } catch (error) { toast(error.message); }
+    }));
+    $('doc-asset-list').querySelectorAll('button[data-asset-del]').forEach((b) => b.addEventListener('click', async () => {
+      if (!window.confirm('Delete this asset?')) return;
+      try {
+        await api(`/documents/${id}/assets/${encodeURIComponent(b.dataset.assetDel)}`, { method: 'DELETE' });
+        await refreshAssets();
+      } catch (error) { toast(error.message); }
+    }));
+  }
+
+  $('doc-asset-upload').addEventListener('click', async () => {
+    const file = $('doc-asset-file').files[0];
+    if (!file) { toast('Choose a file first'); return; }
+    try {
+      const res = await fetch(`/documents/${id}/assets?name=${encodeURIComponent(file.name)}&contentType=${encodeURIComponent(file.type || 'application/octet-stream')}`, { method: 'POST', body: file, credentials: 'include' });
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'Upload failed');
+      await refreshAssets();
+    } catch (error) { toast(error.message); }
+  });
+
+  $('doc-asset-import').addEventListener('click', async () => {
+    const url = $('doc-asset-url').value.trim();
+    if (!url) { toast('Enter a URL'); return; }
+    try {
+      await api(`/documents/${id}/assets/import`, { method: 'POST', json: { url, filename: url.split('/').pop() || 'asset' } });
+      $('doc-asset-url').value = '';
+      await refreshAssets();
+    } catch (error) { toast(error.message); }
+  });
+
+  await refreshAssets();
+  if (state.docCollabTimer) clearInterval(state.docCollabTimer);
+  state.docCollabTimer = null;
+  if (session) {
+    state.docCollabTimer = setInterval(async () => {
+      if (document.hidden || state.tab !== 'documents') return;
+      try {
+        const data = await api(`/documents/${id}/steps?epoch=${encodeURIComponent(session.epoch)}&version=${session.version}`);
+        if (data.steps && data.steps.length) {
+          session.version = data.version;
+          const latest = data.steps[data.steps.length - 1];
+          if (latest.step && typeof latest.step.content === 'string' && latest.step.clientId !== 'web') {
+            $('doc-content').value = latest.step.content;
+            if (latest.step.title) $('doc-title').value = latest.step.title;
+          }
+          $('doc-collab-status').textContent = `Collaboration session active (version ${session.version}).`;
+        }
+      } catch (error) {
+        $('doc-collab-status').textContent = error.message;
+      }
+    }, 3000);
+  }
 }
 
 async function renderNotes() {
@@ -867,6 +1012,646 @@ function stopPolling() {
   state.pollTimer = null;
 }
 
+
+// --- Auth extras: OAuth, passkeys, password reset --------------------------
+
+function b64urlToBuf(value) {
+  let raw = String(value).replace(/-/g, '+').replace(/_/g, '/');
+  while (raw.length % 4) raw += '=';
+  const bin = atob(raw);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+  return bytes.buffer;
+}
+
+function bufToB64url(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let bin = '';
+  bytes.forEach((b) => { bin += String.fromCharCode(b); });
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function renderOAuthButtons(config) {
+  const el = $('oauth-buttons');
+  if (!el) return;
+  const buttons = [];
+  if (config && config.google) buttons.push('<a class="button" href="/api/auth/oauth/google?redirect=/">Sign in with Google</a>');
+  if (config && config.oidc) buttons.push(`<a class="button" href="/api/auth/oauth/oidc?redirect=/">Sign in with ${esc(config.oidcLabel || 'OIDC')}</a>`);
+  el.innerHTML = buttons.join('');
+}
+
+$('passkey-signin-btn').addEventListener('click', async () => {
+  try {
+    const email = String(new FormData($('signin-form')).get('email') || '').trim();
+    const options = await api('/api/auth/passkey/login/options', { method: 'POST', json: email ? { email } : {} });
+    const publicKey = {
+      challenge: b64urlToBuf(options.challenge),
+      rpId: options.rpId,
+      timeout: options.timeout,
+      userVerification: options.userVerification,
+      allowCredentials: (options.allowCredentials || []).map((c) => ({ type: c.type, id: b64urlToBuf(c.id), transports: c.transports })),
+    };
+    const credential = await navigator.credentials.get({ publicKey });
+    if (!credential) throw new Error('Passkey sign-in was canceled');
+    const data = await api('/api/auth/passkey/login/verify', {
+      method: 'POST',
+      json: {
+        credential: {
+          id: credential.id,
+          rawId: bufToB64url(credential.rawId),
+          type: credential.type,
+          response: {
+            clientDataJSON: bufToB64url(credential.response.clientDataJSON),
+            authenticatorData: bufToB64url(credential.response.authenticatorData),
+            signature: bufToB64url(credential.response.signature),
+            userHandle: credential.response.userHandle ? bufToB64url(credential.response.userHandle) : undefined,
+          },
+        },
+      },
+    });
+    state.me = data.user;
+    await boot();
+  } catch (error) {
+    authError(error);
+  }
+});
+
+$('forgot-btn').addEventListener('click', async () => {
+  const email = window.prompt('Account email');
+  if (!email) return;
+  try {
+    const data = await api('/api/auth/forgot-password', { method: 'POST', json: { email } });
+    if (data.resetToken) {
+      const password = window.prompt('New password (at least 8 characters)');
+      if (!password) return;
+      const result = await api('/api/auth/reset-password', { method: 'POST', json: { token: data.resetToken, password } });
+      state.me = result.user;
+      await boot();
+    } else {
+      toast('Check your email for the reset link');
+    }
+  } catch (error) { authError(error); }
+});
+
+async function registerPasskey() {
+  const name = window.prompt('Passkey name', 'This device');
+  if (!name) return;
+  const options = await api('/api/auth/passkey/register/options', { method: 'POST', json: {} });
+  const publicKey = {
+    ...options,
+    challenge: b64urlToBuf(options.challenge),
+    user: { ...options.user, id: b64urlToBuf(options.user.id) },
+    excludeCredentials: (options.excludeCredentials || []).map((c) => ({ type: c.type, id: b64urlToBuf(c.id), transports: c.transports })),
+  };
+  const credential = await navigator.credentials.create({ publicKey });
+  if (!credential) throw new Error('Passkey creation was canceled');
+  await api('/api/auth/passkey/register/verify', {
+    method: 'POST',
+    json: {
+      name,
+      credential: {
+        id: credential.id,
+        rawId: bufToB64url(credential.rawId),
+        type: credential.type,
+        response: {
+          clientDataJSON: bufToB64url(credential.response.clientDataJSON),
+          attestationObject: bufToB64url(credential.response.attestationObject),
+        },
+      },
+    },
+  });
+}
+
+// --- Management screens ----------------------------------------------------
+
+document.querySelectorAll('button[data-nav]').forEach((button) => {
+  button.addEventListener('click', () => renderManage(button.dataset.nav));
+});
+
+const originalBoot = boot;
+boot = async function patchedBoot() {
+  await originalBoot();
+  if ($('owner-nav') && state.me) $('owner-nav').classList.toggle('hidden', state.me.role !== 'god');
+};
+
+async function renderManage(view) {
+  if (state.docCollabTimer) clearInterval(state.docCollabTimer);
+  state.docCollabTimer = null;
+  state.tab = 'manage';
+  state.manage = view;
+  document.querySelectorAll('#main-tabs button[data-tab]').forEach((b) => b.classList.remove('active'));
+  $('board').classList.add('hidden');
+  $('panel').classList.remove('hidden');
+  try {
+    if (view === 'workspaces') await renderWorkspacesScreen();
+    else if (view === 'teams') await renderTeamsScreen();
+    else if (view === 'git') await renderGitScreen();
+    else if (view === 'account') await renderAccountScreen();
+    else if (view === 'owner') await renderOwnerScreen();
+    else if (view === 'chat') await renderChatScreen();
+  } catch (error) {
+    $('panel').innerHTML = `<p class="error">${esc(error.message)}</p>`;
+  }
+}
+
+async function renderWorkspacesScreen() {
+  const list = (await api('/workspaces')) || [];
+  if (!state.manageWorkspaceId && list.length) state.manageWorkspaceId = list[0].id;
+  const selected = list.find((w) => w.id === state.manageWorkspaceId) || list[0];
+  const detail = selected ? await api(`/workspaces/${selected.id}`) : null;
+  const ws = detail ? detail.workspace : null;
+  $('panel').innerHTML = `
+    <div class="stack">
+      <h3>Workspaces</h3>
+      <form id="ws-create" class="row">
+        <input name="name" placeholder="New workspace name" required maxlength="120" />
+        <button type="submit">Create workspace</button>
+      </form>
+      <div class="row">
+        ${list.length ? list.map((w) => `<button class="${w.id === selected.id ? 'primary' : ''}" data-ws="${w.id}" type="button">${esc(w.name)}</button>`).join('') : '<p class="muted">No workspaces yet.</p>'}
+      </div>
+      ${ws ? `
+      <div class="stack">
+        <h4>${esc(ws.name)}</h4>
+        <form id="ws-update" class="row">
+          <input name="name" value="${esc(ws.name)}" required maxlength="120" />
+          <select name="teamCreation">
+            ${['owner', 'managers', 'members'].map((v) => `<option value="${v}" ${ws.teamCreation === v ? 'selected' : ''}>${v}</option>`).join('')}
+          </select>
+          <button type="submit">Save</button>
+        </form>
+        <h4>Managers</h4>
+        <div class="stack compact">
+          ${(detail.managers || []).map((m) => `<div class="asset-row"><span>${esc(m.name)} (${esc(m.email)}) · ${esc(m.role)}</span><button type="button" class="danger" data-del-manager="${esc(m.userId)}">Remove</button></div>`).join('') || '<p class="muted">No managers.</p>'}
+        </div>
+        <form id="ws-manager-add" class="row">
+          <input name="email" type="email" placeholder="Manager email" required />
+          <select name="role"><option value="admin">admin</option><option value="owner">owner</option></select>
+          <button type="submit">Add manager</button>
+        </form>
+        <h4>Teams</h4>
+        <div class="stack compact">
+          ${(detail.teams || []).map((t) => `<div class="asset-row"><span>${esc(t.name)}</span><span class="key muted">${esc(t.slug || '')}</span></div>`).join('') || '<p class="muted">No teams.</p>'}
+        </div>
+        <form id="ws-team-create" class="row">
+          <input name="name" placeholder="New team name" required maxlength="120" />
+          <input name="slug" placeholder="Slug (optional)" />
+          <button type="submit">Create team</button>
+        </form>
+      </div>` : '<p class="muted">Create a workspace to start.</p>'}
+    </div>`;
+  $('ws-create').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    try {
+      const created = await api('/workspaces', { method: 'POST', json: { name: String(form.get('name') || '') } });
+      state.manageWorkspaceId = created.id;
+      await renderWorkspacesScreen();
+    } catch (error) { toast(error.message); }
+  });
+  $('panel').querySelectorAll('button[data-ws]').forEach((b) => b.addEventListener('click', () => {
+    state.manageWorkspaceId = Number(b.dataset.ws);
+    renderWorkspacesScreen();
+  }));
+  if (!ws) return;
+  $('ws-update').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    try {
+      await api(`/workspaces/${ws.id}`, { method: 'PATCH', json: { name: String(form.get('name') || ''), teamCreation: String(form.get('teamCreation') || 'members') } });
+      toast('Workspace saved');
+      await renderWorkspacesScreen();
+    } catch (error) { toast(error.message); }
+  });
+  $('ws-manager-add').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    try {
+      await api(`/workspaces/${ws.id}/managers`, { method: 'POST', json: { email: String(form.get('email') || ''), role: String(form.get('role') || 'admin') } });
+      await renderWorkspacesScreen();
+    } catch (error) { toast(error.message); }
+  });
+  $('ws-team-create').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    try {
+      const team = await api(`/workspaces/${ws.id}/teams`, { method: 'POST', json: { name: String(form.get('name') || ''), slug: String(form.get('slug') || '') || undefined } });
+      state.manageTeamId = team.id;
+      await renderWorkspacesScreen();
+    } catch (error) { toast(error.message); }
+  });
+  $('panel').querySelectorAll('button[data-del-manager]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Remove this manager?')) return;
+    try {
+      await api(`/workspaces/${ws.id}/managers/${encodeURIComponent(b.dataset.delManager)}`, { method: 'DELETE' });
+      await renderWorkspacesScreen();
+    } catch (error) { toast(error.message); }
+  }));
+}
+
+async function renderTeamsScreen() {
+  const list = (await api('/teams')) || [];
+  if (!state.manageTeamId && list.length) state.manageTeamId = list[0].id;
+  const selected = list.find((t) => t.id === state.manageTeamId) || list[0];
+  const detail = selected ? await api(`/teams/${selected.id}`) : null;
+  const members = selected ? await api(`/teams/${selected.id}/members`) : [];
+  const agents = selected ? await api(`/teams/${selected.id}/ai-agents`).catch(() => []) : [];
+  $('panel').innerHTML = `
+    <div class="stack">
+      <h3>Teams</h3>
+      <div class="row">
+        ${list.length ? list.map((t) => `<button class="${selected && t.id === selected.id ? 'primary' : ''}" data-team="${t.id}" type="button">${esc(t.name)} <span class="muted">(${esc(t.workspaceName || '')})</span></button>`).join('') : '<p class="muted">No teams yet.</p>'}
+      </div>
+      ${detail ? `
+      <div class="stack">
+        <h4>${esc(detail.name)} · ${esc(detail.slug || '')}</h4>
+        <div class="row">
+          <span class="muted">Your role: ${esc(detail.role || detail.managerRole || 'member')}</span>
+          <label class="row"><input id="team-mcp" type="checkbox" ${detail.mcpEnabled ? 'checked' : ''} /> <span>MCP enabled</span></label>
+        </div>
+        <h4>Members</h4>
+        <div class="stack compact">
+          ${(members || []).map((m) => `<div class="asset-row"><span>${esc(m.name)} (${esc(m.email)})</span><span class="row"><select data-member-role="${esc(m.userId)}">${['owner', 'manager', 'member'].map((r) => `<option value="${r}" ${m.role === r ? 'selected' : ''}>${r}</option>`).join('')}</select><button type="button" class="danger" data-del-member="${esc(m.userId)}">Remove</button></span></div>`).join('') || '<p class="muted">No members.</p>'}
+        </div>
+        <form id="team-member-add" class="row">
+          <input name="email" type="email" placeholder="Member email" required />
+          <select name="role"><option value="member">member</option><option value="manager">manager</option><option value="owner">owner</option></select>
+          <button type="submit">Add member</button>
+        </form>
+        <h4>AI agents</h4>
+        <div class="stack compact">
+          ${(agents || []).map((a) => `<div class="asset-row"><span>${esc(a.name)} · ${esc(a.provider)} ${esc(a.model || '')}</span><button type="button" class="danger" data-del-agent="${a.id}">Delete</button></div>`).join('') || '<p class="muted">No agents yet.</p>'}
+        </div>
+        <form id="agent-create" class="row">
+          <input name="name" placeholder="Agent name" required />
+          <input name="provider" value="openai" placeholder="Provider" />
+          <input name="model" placeholder="Model" />
+          <button type="submit">Create agent</button>
+        </form>
+      </div>` : ''}
+    </div>`;
+  $('panel').querySelectorAll('button[data-team]').forEach((b) => b.addEventListener('click', () => {
+    state.manageTeamId = Number(b.dataset.team);
+    renderTeamsScreen();
+  }));
+  if (!detail) return;
+  $('team-mcp').addEventListener('change', async (event) => {
+    try {
+      await api(`/teams/${detail.id}`, { method: 'PATCH', json: { mcpEnabled: event.target.checked } });
+      toast('Team saved');
+    } catch (error) { toast(error.message); }
+  });
+  $('team-member-add').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    try {
+      await api(`/teams/${detail.id}/members`, { method: 'POST', json: { email: String(form.get('email') || ''), role: String(form.get('role') || 'member') } });
+      await renderTeamsScreen();
+    } catch (error) { toast(error.message); }
+  });
+  $('panel').querySelectorAll('select[data-member-role]').forEach((sel) => sel.addEventListener('change', async () => {
+    try {
+      await api(`/teams/${detail.id}/members/${encodeURIComponent(sel.dataset.memberRole)}`, { method: 'PATCH', json: { role: sel.value } });
+      toast('Role updated');
+    } catch (error) { toast(error.message); }
+  }));
+  $('panel').querySelectorAll('button[data-del-member]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Remove this member?')) return;
+    try {
+      await api(`/teams/${detail.id}/members/${encodeURIComponent(b.dataset.delMember)}`, { method: 'DELETE' });
+      await renderTeamsScreen();
+    } catch (error) { toast(error.message); }
+  }));
+  $('agent-create').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    try {
+      await api(`/teams/${detail.id}/ai-agents`, { method: 'POST', json: { name: String(form.get('name') || ''), provider: String(form.get('provider') || 'openai'), model: String(form.get('model') || '') } });
+      await renderTeamsScreen();
+    } catch (error) { toast(error.message); }
+  });
+  $('panel').querySelectorAll('button[data-del-agent]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Delete this agent?')) return;
+    try {
+      await api(`/teams/${detail.id}/ai-agents/${b.dataset.delAgent}`, { method: 'DELETE' });
+      await renderTeamsScreen();
+    } catch (error) { toast(error.message); }
+  }));
+}
+
+async function renderGitScreen() {
+  const teams = (await api('/teams')) || [];
+  if (!state.manageTeamId && teams.length) state.manageTeamId = teams[0].id;
+  const team = teams.find((t) => t.id === state.manageTeamId) || teams[0];
+  const connections = team ? (await api(`/teams/${team.id}/git-connections`).catch(() => [])) : [];
+  let repos = [];
+  if (state.current) repos = (await api(`/projects/${encodeURIComponent(state.current.project.pathKey)}/repositories`).catch(() => [])) || [];
+  $('panel').innerHTML = `
+    <div class="stack">
+      <h3>Git connections</h3>
+      <div class="row">
+        ${teams.map((t) => `<button class="${team && t.id === team.id ? 'primary' : ''}" data-git-team="${t.id}" type="button">${esc(t.name)}</button>`).join('') || '<p class="muted">No teams.</p>'}
+      </div>
+      ${team ? `
+      <div class="stack">
+        <div class="row">
+          <a class="button" href="/teams/${team.id}/git-connections/oauth/start?redirect=/&provider=github">Connect GitHub</a>
+          <a class="button" href="/teams/${team.id}/git-connections/oauth/start?redirect=/&provider=gitlab">Connect GitLab</a>
+        </div>
+        <div class="stack compact">
+          ${(connections || []).map((c) => `<div class="asset-row"><span>${esc(c.name)} · ${esc(c.provider)}</span><button type="button" class="danger" data-del-conn="${c.id}">Disconnect</button></div>`).join('') || '<p class="muted">No git connections for this team.</p>'}
+        </div>
+      </div>` : ''}
+      ${state.current ? `
+      <div class="stack">
+        <h4>Repositories for ${esc(state.current.project.key)}</h4>
+        <form id="repo-add" class="row">
+          <input name="repository" placeholder="owner/name" required />
+          <button type="submit">Connect repository</button>
+        </form>
+        <div class="stack compact">
+          ${(repos || []).map((r) => `<div class="asset-row"><span>${esc(r.repository)}</span><span class="row"><button type="button" data-sync-repo="${r.id}">Sync PRs</button><button type="button" class="danger" data-del-repo="${r.id}">Disconnect</button></span></div>`).join('') || '<p class="muted">No repositories connected.</p>'}
+        </div>
+      </div>` : ''}
+    </div>`;
+  $('panel').querySelectorAll('button[data-git-team]').forEach((b) => b.addEventListener('click', () => {
+    state.manageTeamId = Number(b.dataset.gitTeam);
+    renderGitScreen();
+  }));
+  $('panel').querySelectorAll('button[data-del-conn]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Disconnect this git connection?')) return;
+    try {
+      await api(`/teams/${team.id}/git-connections/${b.dataset.delConn}`, { method: 'DELETE' });
+      await renderGitScreen();
+    } catch (error) { toast(error.message); }
+  }));
+  if (state.current) {
+    $('repo-add').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const form = new FormData(event.target);
+      try {
+        await api(`/projects/${encodeURIComponent(state.current.project.pathKey)}/repositories`, { method: 'POST', json: { repository: String(form.get('repository') || '') } });
+        await renderGitScreen();
+      } catch (error) { toast(error.message); }
+    });
+    $('panel').querySelectorAll('button[data-sync-repo]').forEach((b) => b.addEventListener('click', async () => {
+      try {
+        const result = await api(`/projects/${encodeURIComponent(state.current.project.pathKey)}/repositories/${b.dataset.syncRepo}/sync`, { method: 'POST' });
+        toast(`Synced ${result.pulls} PRs, linked ${result.linked}`);
+      } catch (error) { toast(error.message); }
+    }));
+    $('panel').querySelectorAll('button[data-del-repo]').forEach((b) => b.addEventListener('click', async () => {
+      if (!window.confirm('Disconnect this repository?')) return;
+      try {
+        await api(`/projects/${encodeURIComponent(state.current.project.pathKey)}/repositories/${b.dataset.delRepo}`, { method: 'DELETE' });
+        await renderGitScreen();
+      } catch (error) { toast(error.message); }
+    }));
+  }
+}
+
+async function renderAccountScreen() {
+  const [me, prefs, keys, passkeys, push] = await Promise.all([
+    api('/me'),
+    api('/account/preferences'),
+    api('/account/api-keys'),
+    api('/account/passkeys'),
+    api('/push/config').catch(() => ({ enabled: false })),
+  ]);
+  $('panel').innerHTML = `
+    <div class="stack">
+      <h3>Account and security</h3>
+      <div class="comment"><strong>${esc(me.name)}</strong><p class="muted">${esc(me.email)} · ${me.emailVerified ? 'Email verified' : 'Email not verified'}</p>
+        ${me.emailVerified ? '' : '<button id="verify-email-btn" type="button">Send verification email</button>'}
+      </div>
+      <h4>Preferences</h4>
+      <form id="prefs-form" class="row">
+        <select name="theme">${['system', 'light', 'dark'].map((v) => `<option value="${v}" ${prefs.theme === v ? 'selected' : ''}>${v}</option>`).join('')}</select>
+        <input name="locale" value="${esc(prefs.locale || 'en')}" placeholder="Locale" />
+        <button type="submit">Save preferences</button>
+      </form>
+      <h4>API keys</h4>
+      <div class="stack compact">
+        ${(keys || []).map((k) => `<div class="asset-row"><span>${esc(k.name)} · ${esc(k.keyPrefix)}</span><button type="button" class="danger" data-del-key="${esc(k.id)}">Revoke</button></div>`).join('') || '<p class="muted">No API keys.</p>'}
+      </div>
+      <form id="key-create" class="row">
+        <input name="name" placeholder="Key name" required maxlength="80" />
+        <button type="submit">Create API key</button>
+      </form>
+      <h4>Passkeys</h4>
+      <div class="stack compact">
+        ${(passkeys || []).map((p) => `<div class="asset-row"><span>${esc(p.name)}</span><button type="button" class="danger" data-del-passkey="${p.id}">Remove</button></div>`).join('') || '<p class="muted">No passkeys.</p>'}
+      </div>
+      <button id="passkey-add-btn" type="button">Add passkey</button>
+      <h4>Web Push</h4>
+      <p class="muted">${push.enabled ? 'Web Push is configured for this instance.' : 'Web Push is not configured.'}</p>
+      ${push.enabled ? '<button id="push-enable-btn" type="button">Enable push on this device</button>' : ''}
+    </div>`;
+  const verifyBtn = $('verify-email-btn');
+  if (verifyBtn) verifyBtn.addEventListener('click', async () => {
+    try {
+      const data = await api('/api/auth/send-verification-email', { method: 'POST', json: {} });
+      if (data.token) await api(`/api/auth/verify-email?token=${encodeURIComponent(data.token)}`);
+      toast(data.sent ? 'Verification email sent' : data.token ? 'Email verified' : 'Email delivery is not configured');
+      await renderAccountScreen();
+    } catch (error) { toast(error.message); }
+  });
+  $('prefs-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    try {
+      await api('/account/preferences', { method: 'PATCH', json: { theme: String(form.get('theme') || 'system'), locale: String(form.get('locale') || 'en') } });
+      toast('Preferences saved');
+    } catch (error) { toast(error.message); }
+  });
+  $('key-create').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    try {
+      const created = await api('/account/api-keys', { method: 'POST', json: { name: String(form.get('name') || '') } });
+      window.prompt('Copy your new API key now. It will not be shown again.', created.key);
+      await renderAccountScreen();
+    } catch (error) { toast(error.message); }
+  });
+  $('panel').querySelectorAll('button[data-del-key]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Revoke this API key?')) return;
+    try {
+      await api(`/account/api-keys/${encodeURIComponent(b.dataset.delKey)}`, { method: 'DELETE' });
+      await renderAccountScreen();
+    } catch (error) { toast(error.message); }
+  }));
+  $('passkey-add-btn').addEventListener('click', async () => {
+    try {
+      await registerPasskey();
+      toast('Passkey added');
+      await renderAccountScreen();
+    } catch (error) { toast(error.message); }
+  });
+  $('panel').querySelectorAll('button[data-del-passkey]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Remove this passkey?')) return;
+    try {
+      await api(`/account/passkeys/${b.dataset.delPasskey}`, { method: 'DELETE' });
+      await renderAccountScreen();
+    } catch (error) { toast(error.message); }
+  }));
+  if ($('push-enable-btn')) $('push-enable-btn').addEventListener('click', async () => {
+    try {
+      if (!('serviceWorker' in navigator) || !('PushManager' in window)) throw new Error('Push is not supported in this browser');
+      const permission = await Notification.requestPermission();
+      if (permission !== 'granted') throw new Error('Notification permission was not granted');
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64urlToBuf(push.vapidPublicKey || '') });
+      await api('/push/subscriptions', { method: 'POST', json: sub.toJSON() });
+      toast('Push enabled on this device');
+    } catch (error) { toast(error.message); }
+  });
+}
+
+async function renderOwnerScreen() {
+  if (!state.me || state.me.role !== 'god') {
+    $('panel').innerHTML = '<p class="error">Only the instance owner can manage tenants.</p>';
+    return;
+  }
+  const data = await api('/admin/tenants');
+  const tenants = data.tenants || [];
+  $('panel').innerHTML = `
+    <div class="stack">
+      <h3>Instance owner</h3>
+      <form id="tenant-create" class="stack compact">
+        <div class="row">
+          <input name="id" placeholder="Tenant id (lowercase)" required maxlength="40" />
+          <input name="name" placeholder="Tenant name" required />
+        </div>
+        <div class="row">
+          <select name="mode"><option value="shared">shared</option><option value="remote">remote</option><option value="binding">binding</option></select>
+          <input name="host" placeholder="Custom host (optional)" />
+          <button type="submit">Create tenant</button>
+        </div>
+      </form>
+      <div class="stack compact">
+        ${tenants.map((t) => `<div class="asset-row"><span>${esc(t.id)} · ${esc(t.name)} · ${esc(t.mode)} ${t.databaseId ? `(${esc(t.databaseId)})` : ''}</span><span class="row"><button type="button" data-provision="${esc(t.id)}">Provision D1</button><button type="button" class="danger" data-del-tenant="${esc(t.id)}">Delete</button></span></div>`).join('') || '<p class="muted">No tenants yet.</p>'}
+      </div>
+    </div>`;
+  $('tenant-create').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    const body = { id: String(form.get('id') || ''), name: String(form.get('name') || ''), mode: String(form.get('mode') || 'shared') };
+    const host = String(form.get('host') || '').trim();
+    if (host) body.host = host;
+    try {
+      await api('/admin/tenants', { method: 'POST', json: body });
+      await renderOwnerScreen();
+    } catch (error) { toast(error.message); }
+  });
+  $('panel').querySelectorAll('button[data-provision]').forEach((b) => b.addEventListener('click', async () => {
+    try {
+      await api(`/admin/tenants/${encodeURIComponent(b.dataset.provision)}/provision`, { method: 'POST', json: {} });
+      toast('Tenant provisioned');
+      await renderOwnerScreen();
+    } catch (error) { toast(error.message); }
+  }));
+  $('panel').querySelectorAll('button[data-del-tenant]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Delete this tenant? This cannot be undone.')) return;
+    try {
+      await api(`/admin/tenants/${encodeURIComponent(b.dataset.delTenant)}`, { method: 'DELETE' });
+      await renderOwnerScreen();
+    } catch (error) { toast(error.message); }
+  }));
+}
+
+async function renderChatScreen() {
+  if (!state.current) {
+    $('panel').innerHTML = '<p class="muted">Select a project first.</p>';
+    return;
+  }
+  const pathKey = encodeURIComponent(state.current.project.pathKey);
+  const agents = (await api(`/projects/${pathKey}/ai-agents/options`)) || [];
+  if (!agents.length) {
+    $('panel').innerHTML = '<h3>AI chat</h3><p class="muted">No agents are available for this project. Create one under Teams.</p>';
+    return;
+  }
+  if (!state.manageAgentId || !agents.some((a) => a.id === state.manageAgentId)) state.manageAgentId = agents[0].id;
+  const agentId = state.manageAgentId;
+  const messages = (await api(`/projects/${pathKey}/ai-agents/${agentId}/chat`)) || [];
+  $('panel').innerHTML = `
+    <div class="stack">
+      <h3>AI chat</h3>
+      <div class="row">
+        <select id="chat-agent">
+          ${agents.map((a) => `<option value="${a.id}" ${a.id === agentId ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}
+        </select>
+      </div>
+      <div id="chat-messages" class="stack compact">
+        ${messages.map((m) => `<div class="comment"><div class="comment-meta">${esc(m.role)} · ${esc(m.status)} · ${esc(formatDate(m.createdAt))}</div><p>${esc(m.content)}</p></div>`).join('') || '<p class="muted">No messages yet.</p>'}
+      </div>
+      <form id="chat-form" class="stack compact">
+        <textarea id="chat-content" placeholder="Ask the agent..." required></textarea>
+        <div class="row">
+          <button type="submit" class="primary">Send</button>
+          <button id="chat-cancel" type="button">Cancel run</button>
+        </div>
+      </form>
+      <div id="chat-trace" class="stack compact"></div>
+    </div>`;
+  $('chat-agent').addEventListener('change', (event) => {
+    state.manageAgentId = Number(event.target.value);
+    renderChatScreen();
+  });
+  let activeMessage = null;
+  let source = null;
+  function closeStream() {
+    if (source) source.close();
+    source = null;
+  }
+  $('chat-cancel').addEventListener('click', async () => {
+    if (!activeMessage) { toast('No active run'); return; }
+    try {
+      await api(`/projects/${pathKey}/ai-agents/${agentId}/chat/${activeMessage}/cancel`, { method: 'POST' });
+      closeStream();
+      activeMessage = null;
+      await renderChatScreen();
+    } catch (error) { toast(error.message); }
+  });
+  function streamMessage(messageId) {
+    closeStream();
+    activeMessage = messageId;
+    source = new EventSource(`/projects/${pathKey}/ai-agents/${agentId}/chat/${messageId}/stream?after=0`);
+    const trace = $('chat-trace');
+    source.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data);
+        const line = document.createElement('div');
+        line.className = 'activity-item';
+        line.textContent = `${data.kind || 'event'}: ${typeof data.data === 'string' ? data.data : JSON.stringify(data.data)}`;
+        trace.appendChild(line);
+        if (data.kind === 'result' || data.kind === 'error') {
+          closeStream();
+          activeMessage = null;
+          renderChatScreen().then(() => {
+            const box = $('chat-messages');
+            if (box) box.scrollTop = box.scrollHeight;
+          });
+        }
+      } catch (_) {}
+    };
+    source.onerror = () => {
+      closeStream();
+      activeMessage = null;
+      toast('Stream disconnected');
+    };
+  }
+  $('chat-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const content = $('chat-content').value.trim();
+    if (!content) return;
+    try {
+      const created = await api(`/projects/${pathKey}/ai-agents/${agentId}/chat`, { method: 'POST', json: { content } });
+      await renderChatScreen();
+      streamMessage(created.id);
+    } catch (error) { toast(error.message); }
+  });
+}
+
 // --- Start -----------------------------------------------------------------
 
 (async function start() {
@@ -876,5 +1661,6 @@ function stopPolling() {
   } else {
     setAuthTab('signin');
   }
+  renderOAuthButtons(config);
   await boot();
 })();

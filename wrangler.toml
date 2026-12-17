@@ -52,6 +52,10 @@ SCIM_TOKEN = "change-me"
 # GitHub OAuth for repository connections and pull request sync.
 # Put GITHUB_CLIENT_SECRET and GITHUB_WEBHOOK_SECRET as Worker secrets.
 # GITHUB_CLIENT_ID = ""
+# GitLab OAuth for repository connections and merge request sync.
+# Put GITLAB_CLIENT_SECRET and GITLAB_WEBHOOK_SECRET as Worker secrets.
+# GITLAB_CLIENT_ID = ""
+# GITLAB_BASE_URL = "https://gitlab.com"
 # The callback URL is <origin>/git/oauth/callback.
 # Secret used to encrypt import source tokens at rest in D1.
 # IMPORT_ENCRYPTION_KEY = ""

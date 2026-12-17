@@ -21,6 +21,7 @@ p256 = { version = "0.13", default-features = false, features = ["arithmetic", "
 aes-gcm = "0.10"
 hkdf = "0.12"
 js-sys = "0.3"
+futures-util = "0.3"
 
 [profile.release]
 opt-level = "s"

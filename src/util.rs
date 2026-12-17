@@ -381,6 +381,7 @@ pub struct ApiResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    pub stream: Option<worker::Response>,
 }
 
 impl ApiResponse {
@@ -390,6 +391,7 @@ impl ApiResponse {
             status,
             headers: vec![("content-type".into(), "application/json".into())],
             body,
+            stream: None,
         }
     }
 
@@ -406,6 +408,7 @@ impl ApiResponse {
             status: 204,
             headers: Vec::new(),
             body: Vec::new(),
+            stream: None,
         }
     }
 
@@ -414,6 +417,7 @@ impl ApiResponse {
             status,
             headers: vec![("content-type".into(), content_type.into())],
             body,
+            stream: None,
         }
     }
 
@@ -423,6 +427,12 @@ impl ApiResponse {
 
     pub fn header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    pub fn streaming(mut self, response: worker::Response) -> Self {
+        self.status = response.status_code();
+        self.stream = Some(response);
         self
     }
 }

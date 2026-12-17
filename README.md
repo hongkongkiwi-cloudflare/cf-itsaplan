@@ -44,7 +44,8 @@ Set secrets with `npx wrangler secret put <NAME>`:
   reset and notification email through a Resend-compatible API
 - `VAPID_PRIVATE_KEY`, `VAPID_PUBLIC_KEY` and `VAPID_SUBJECT` enable Web Push
 - `GOOGLE_CLIENT_SECRET`, `OIDC_CLIENT_SECRET`, `GITHUB_CLIENT_SECRET`,
-  `GITHUB_WEBHOOK_SECRET` enable the matching sign-in and git integrations
+  `GITHUB_WEBHOOK_SECRET`, `GITLAB_CLIENT_SECRET`, `GITLAB_WEBHOOK_SECRET`
+  enable the matching sign-in and git integrations
 - `CF_API_TOKEN` and `CF_ACCOUNT_ID` let the Worker provision and query remote
   tenant D1 databases
 
@@ -108,7 +109,7 @@ See [docs/multi-tenant.md](docs/multi-tenant.md) for details.
 | Notifications | `src/handlers/notify.rs`, `push.rs`: inbox, email, Web Push, Slack/Discord/Telegram |
 | MCP OAuth | `src/handlers/oauth.rs`: dynamic client registration, authorize, token |
 | Features | `fields.rs`, `docs.rs`, `extras.rs`: fields, checklists, work logs, templates, boards, dashboards, documents, note boards, analytics, notifications, agents, imports |
-| Platform | `runtime.rs`: MCP JSON-RPC server and agent runner protocol; `platform.rs`: signed webhook delivery, link previews, SCIM 2.0; `passkey.rs`: WebAuthn; `git.rs`: GitHub OAuth, PR webhook and sync |
+| Platform | `runtime.rs`: MCP JSON-RPC server and agent runner protocol; `platform.rs`: signed webhook delivery, link previews, SCIM 2.0; `passkey.rs`: WebAuthn; `git.rs`: GitHub and GitLab OAuth, PR/MR webhook and sync |
 | Web UI | `web/index.html`, `web/app.js`, `web/style.css` served by the Worker |
 
 ### Auth
@@ -173,11 +174,15 @@ the same jobs on demand for the instance owner. Each run does:
 - Projects, columns, labels, issue types, roles, views, cycles, initiatives,
   webhooks, repositories, git connections
 - Issues, comments, activity, links, shares, attachments
-- Documents, note boards, checklists, work logs, custom fields, templates,
-  boards, dashboards, analytics, favorites, notifications
+- Documents (revisions, collaboration sessions/steps, assets, access, lock),
+  note boards, checklists, work logs, custom fields, templates, boards,
+  dashboards, analytics, favorites, notifications
 - Sync, link previews, push subscriptions, avatars, account preferences
 - Agent runs: `/agent-chats/claim`, `/agent-chats/invoke`,
   `/agent-chats/:id/heartbeat|events|result`
+- Agent chat streaming: `GET /projects/:projectKey/ai-agents/:id/chat/:messageId/stream`
+  (SSE) and `POST .../cancel`; model tokens and tool trace events stream while the
+  background job runs
 - Team integrations: `/teams/:id/integrations*`
 - MCP: `POST /mcp` (JSON-RPC, 39 tools)
 - Admin: `/admin/tenants*`
@@ -204,16 +209,15 @@ secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
 
 ## Limitations
 
-- No token-by-token agent streaming: agent trace events are stored in D1 and
-  read by polling the events route.
-- Document realtime collaboration, document assets and fine-grained document
-  access controls are not implemented.
 - Import jobs map Plane, Linear and Trello states to columns with a fixed
   state-type mapping.
-- Workspace admin, team management, git connections, account security and
-  owner screens use the API; the embedded UI covers sign-in, projects, the
-  board, issue drawer, documents, note boards, analytics, notifications and
-  project settings.
+- Git integrations cover GitHub and GitLab; other providers need their own
+  client.
+- The embedded UI covers sign-in (password, OIDC/Google, passkey, password
+  reset), projects, board, issue drawer, documents (collaboration, assets,
+  access, lock), note boards, analytics, AI chat with streamed trace, workspaces,
+  teams, git connections, account security and owner tenant screens. It is a
+  compact single-page UI, not a full Next.js screen set.
 - Shared-database tenants see the same data. Give every additional tenant its
   own database (`binding` or `remote`).
 

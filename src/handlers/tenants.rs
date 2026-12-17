@@ -50,6 +50,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0009_tenants.sql",
         include_str!("../../migrations/0009_tenants.sql"),
     ),
+    (
+        "0010_docs_collab.sql",
+        include_str!("../../migrations/0010_docs_collab.sql"),
+    ),
 ];
 
 const TENANT_SELECT: &str = "SELECT id, name, mode, binding_name, database_id, storage_used_bytes, storage_limit_bytes, storage_status, storage_checked_at, created_at, updated_at FROM tenant";

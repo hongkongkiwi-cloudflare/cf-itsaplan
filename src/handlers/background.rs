@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use worker::wasm_bindgen::JsValue;
@@ -1803,6 +1806,7 @@ async fn llm_chat(
     model: &str,
     messages: &Value,
     tools: &Value,
+    message_id: i64,
 ) -> Result<Value, String> {
     let api_key = var(env, "AI_API_KEY").unwrap_or_default();
     if api_key.trim().is_empty() {
@@ -1816,12 +1820,13 @@ async fn llm_chat(
     let mut payload = json!({
         "model": model,
         "messages": messages,
+        "stream": true,
     });
     if tools.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
         payload["tools"] = tools.clone();
     }
     let body = payload.to_string();
-    let mut headers = Headers::new();
+    let headers = Headers::new();
     let _ = headers.set("content-type", "application/json");
     let _ = headers.set("authorization", &format!("Bearer {}", api_key.trim()));
     let mut init = RequestInit::new();
@@ -1834,20 +1839,120 @@ async fn llm_chat(
         .await
         .map_err(|e| e.to_string())?;
     let status = resp.status_code();
-    let text = resp.text().await.map_err(|e| e.to_string())?;
     if !(200..300).contains(&status) {
+        let text = resp.text().await.unwrap_or_default();
         return Err(format!(
             "Model HTTP {status}: {}",
             text.chars().take(300).collect::<String>()
         ));
     }
-    let value: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    value
-        .get("choices")
-        .and_then(|c| c.get(0))
-        .and_then(|c| c.get("message"))
-        .cloned()
-        .ok_or_else(|| "Model response had no message".to_string())
+    let mut raw = String::new();
+    let mut content = String::new();
+    let mut calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut saw_sse = false;
+    let mut stream = resp.stream().map_err(|e| e.to_string())?;
+    let mut buffer = String::new();
+    while let Some(item) = stream.next().await {
+        let bytes = item.map_err(|e| e.to_string())?;
+        let chunk = String::from_utf8_lossy(&bytes);
+        raw.push_str(&chunk);
+        buffer.push_str(&chunk);
+        while let Some(pos) = buffer.find('\n') {
+            let line = buffer[..pos].trim().to_string();
+            buffer.drain(..=pos);
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            saw_sse = true;
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            let delta = value
+                .pointer("/choices/0/delta")
+                .or_else(|| value.pointer("/choices/0/message"));
+            let Some(delta) = delta else {
+                continue;
+            };
+            if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
+                if !text.is_empty() {
+                    content.push_str(text);
+                    chat_event(
+                        env,
+                        message_id,
+                        "token",
+                        json!({ "delta": text, "content": content }),
+                    )
+                    .await;
+                }
+            }
+            if let Some(items) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                for tc in items {
+                    let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let entry = calls
+                        .entry(idx)
+                        .or_insert_with(|| (String::new(), String::new(), String::new()));
+                    if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+                        if !id.is_empty() {
+                            entry.0 = id.to_string();
+                        }
+                    }
+                    if let Some(func) = tc.get("function") {
+                        if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
+                            if !name.is_empty() {
+                                entry.1.push_str(name);
+                            }
+                        }
+                        if let Some(args) = func.get("arguments").and_then(|v| v.as_str()) {
+                            entry.2.push_str(args);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !saw_sse {
+        if let Ok(value) = serde_json::from_str::<Value>(&raw) {
+            if let Some(message) = value.pointer("/choices/0/message") {
+                return Ok(message.clone());
+            }
+        }
+    }
+    let mut message = json!({ "role": "assistant", "content": content });
+    if !calls.is_empty() {
+        let items: Vec<Value> = calls
+            .into_iter()
+            .map(|(idx, (id, name, args))| {
+                json!({
+                    "id": if id.is_empty() { format!("call_{idx}") } else { id },
+                    "type": "function",
+                    "function": { "name": name, "arguments": args }
+                })
+            })
+            .collect();
+        message["tool_calls"] = json!(items);
+    }
+    Ok(message)
+}
+
+async fn chat_canceled(env: &Env, message_id: i64) -> bool {
+    #[derive(Deserialize)]
+    struct Row {
+        status: String,
+    }
+    first::<Row>(
+        env,
+        "SELECT status FROM agent_chat_message WHERE id = ?",
+        &[message_id.into()],
+    )
+    .await
+    .ok()
+    .flatten()
+    .map(|r| r.status == "canceled")
+    .unwrap_or(false)
 }
 
 async fn chat_actor(env: &Env, user_id: Option<&str>, project_id: Option<i64>) -> Option<AuthUser> {
@@ -2001,14 +2106,23 @@ async fn process_agent_chats(env: &Env) -> Result<(), crate::error::ApiError> {
         let actor = chat_actor(env, job.user_id.as_deref(), job.project_id).await;
         let mut final_content: Option<String> = None;
         let mut failure: Option<String> = None;
+        let mut canceled = false;
         for _ in 0..6 {
-            let message = match llm_chat(env, &model, &json!(messages), &tools).await {
+            if chat_canceled(env, job.id).await {
+                canceled = true;
+                break;
+            }
+            let message = match llm_chat(env, &model, &json!(messages), &tools, job.id).await {
                 Ok(m) => m,
                 Err(error) => {
                     failure = Some(error);
                     break;
                 }
             };
+            if chat_canceled(env, job.id).await {
+                canceled = true;
+                break;
+            }
             let content = message
                 .get("content")
                 .and_then(|c| c.as_str())
@@ -2077,6 +2191,16 @@ async fn process_agent_chats(env: &Env) -> Result<(), crate::error::ApiError> {
                     "content": result.to_string(),
                 }));
             }
+        }
+        if canceled {
+            run(
+                env,
+                "UPDATE agent_chat_message SET status = 'canceled' WHERE id = ?",
+                &[job.id.into()],
+            )
+            .await?;
+            chat_event(env, job.id, "status", json!({ "status": "canceled" })).await;
+            continue;
         }
         if failure.is_none() && final_content.is_none() {
             failure = Some("The agent stopped after too many tool steps".into());

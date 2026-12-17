@@ -26,6 +26,9 @@
           <label>Email or username <input name="email" autocomplete="username" required /></label>
           <label>Password <input name="password" type="password" autocomplete="current-password" required /></label>
           <button class="primary" type="submit">Sign in</button>
+          <button id="passkey-signin-btn" type="button">Sign in with passkey</button>
+          <div id="oauth-buttons" class="stack compact"></div>
+          <button id="forgot-btn" class="link-btn" type="button">Forgot password?</button>
         </form>
         <form id="signup-form" class="stack hidden">
           <label>Name <input name="name" autocomplete="name" required maxlength="120" /></label>
@@ -46,6 +49,17 @@
         <div class="sidebar-section">
           <div class="section-title">Projects</div>
           <div id="project-list" class="project-list"></div>
+        </div>
+        <div class="sidebar-section">
+          <div class="section-title">Manage</div>
+          <div class="stack compact">
+            <button data-nav="workspaces" type="button">Workspaces</button>
+            <button data-nav="teams" type="button">Teams</button>
+            <button data-nav="git" type="button">Git connections</button>
+            <button data-nav="chat" type="button">AI chat</button>
+            <button data-nav="account" type="button">Account and security</button>
+            <button data-nav="owner" id="owner-nav" class="hidden" type="button">Instance owner</button>
+          </div>
         </div>
         <div class="sidebar-section">
           <div class="section-title">New project</div>

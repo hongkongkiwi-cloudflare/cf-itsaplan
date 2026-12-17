@@ -84,6 +84,15 @@ fn csrf_rejected(env: &Env, http: &HttpReq) -> bool {
 }
 
 fn into_worker_response(resp: ApiResponse) -> worker::Result<Response> {
+    if let Some(mut stream) = resp.stream {
+        let headers = stream.headers_mut();
+        for (name, value) in &resp.headers {
+            if name != "content-type" {
+                headers.set(name, value)?;
+            }
+        }
+        return Ok(stream);
+    }
     let headers = Headers::new();
     for (name, value) in &resp.headers {
         headers.append(name, value)?;
@@ -1316,7 +1325,7 @@ async fn dispatch(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
         ("GET", ["projects", project_key, "documents"]) => {
             let user = auth::require_auth(env, req).await?;
             let access = resolve_project_key(env, &user, project_key).await?;
-            return docs::list_project_documents(env, &access).await;
+            return docs::list_project_documents(env, &user, &access).await;
         }
         ("POST", ["projects", project_key, "documents"]) => {
             let user = auth::require_auth(env, req).await?;
@@ -1410,6 +1419,71 @@ async fn dispatch(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
             let doc_id = parse_id(id, "document")?;
             let iid = parse_id(initiative_id, "initiative")?;
             return docs::remove_document_initiative(env, &user, doc_id, iid).await;
+        }
+        ("POST", ["documents", id, "access"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let doc_id = parse_id(id, "document")?;
+            return docs::set_document_access(env, &user, doc_id, req).await;
+        }
+        ("GET", ["documents", id, "access-candidates"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let doc_id = parse_id(id, "document")?;
+            return docs::document_access_candidates(env, &user, doc_id).await;
+        }
+        ("POST", ["documents", id, "lock"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let doc_id = parse_id(id, "document")?;
+            return docs::set_document_locked(env, &user, doc_id, req, true).await;
+        }
+        ("POST", ["documents", id, "unlock"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let doc_id = parse_id(id, "document")?;
+            return docs::set_document_locked(env, &user, doc_id, req, false).await;
+        }
+        ("POST", ["documents", id, "session"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let doc_id = parse_id(id, "document")?;
+            return docs::open_document_session(env, &user, doc_id).await;
+        }
+        ("GET", ["documents", id, "steps"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let doc_id = parse_id(id, "document")?;
+            return docs::get_document_steps(env, &user, doc_id, req).await;
+        }
+        ("POST", ["documents", id, "steps"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let doc_id = parse_id(id, "document")?;
+            return docs::save_document_steps(env, &user, doc_id, req).await;
+        }
+        ("GET", ["documents", id, "assets"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let doc_id = parse_id(id, "document")?;
+            return docs::list_document_assets(env, &user, doc_id).await;
+        }
+        ("POST", ["documents", id, "assets"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let doc_id = parse_id(id, "document")?;
+            return docs::upload_document_asset(env, &user, doc_id, req).await;
+        }
+        ("POST", ["documents", id, "assets", "import"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let doc_id = parse_id(id, "document")?;
+            return docs::import_document_asset(env, &user, doc_id, req).await;
+        }
+        ("GET", ["documents", id, "assets", public_id, "view"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let doc_id = parse_id(id, "document")?;
+            return docs::view_document_asset(env, &user, doc_id, public_id).await;
+        }
+        ("GET", ["documents", id, "assets", public_id, "raw"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let doc_id = parse_id(id, "document")?;
+            return docs::get_document_asset_raw(env, &user, doc_id, public_id).await;
+        }
+        ("DELETE", ["documents", id, "assets", public_id]) => {
+            let user = auth::require_auth(env, req).await?;
+            let doc_id = parse_id(id, "document")?;
+            return docs::delete_document_asset(env, &user, doc_id, public_id).await;
         }
         ("GET", ["documents", id, "revisions"]) => {
             let user = auth::require_auth(env, req).await?;
@@ -1603,6 +1677,28 @@ async fn dispatch(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
             let aid = parse_id(agent_id, "agent")?;
             return extras::list_agent_chat(env, &user, &access, aid).await;
         }
+        ("GET", ["projects", project_key, "ai-agents", agent_id, "chat", message_id, "stream"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let access = resolve_project_key(env, &user, project_key).await?;
+            let _ = access;
+            let aid = parse_id(agent_id, "agent")?;
+            let mid = parse_id(message_id, "chat message")?;
+            let after = req
+                .query
+                .get("after")
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(0);
+            return runtime::stream_chat_events(env, &user, project_key, aid, mid, after).await;
+        }
+        (
+            "POST",
+            ["projects", project_key, "ai-agents", agent_id, "chat", message_id, "cancel"],
+        ) => {
+            let user = auth::require_auth(env, req).await?;
+            let aid = parse_id(agent_id, "agent")?;
+            let mid = parse_id(message_id, "chat message")?;
+            return runtime::cancel_chat(env, &user, project_key, aid, mid).await;
+        }
         ("GET", ["projects", project_key, "ai-agents", agent_id, "chat", message_id, "events"]) => {
             let user = auth::require_auth(env, req).await?;
             let aid = parse_id(agent_id, "agent")?;
@@ -1723,6 +1819,7 @@ async fn dispatch(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
         }
         ("GET", ["git", "oauth", "callback"]) => return git::oauth_callback(env, req).await,
         ("POST", ["webhooks", "github"]) => return git::github_webhook(env, req).await,
+        ("POST", ["webhooks", "gitlab"]) => return git::gitlab_webhook(env, req).await,
 
         _ => {}
     }

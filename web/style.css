@@ -521,3 +521,31 @@ label {
 .bar-track { background: rgba(127, 127, 127, 0.18); height: 8px; border-radius: 4px; overflow: hidden; display: block; }
 .bar-fill { background: #6366f1; height: 100%; display: block; }
 .bar-count { font-variant-numeric: tabular-nums; }
+
+.link-btn {
+  background: transparent;
+  border: none;
+  color: var(--accent);
+  padding: 4px 0;
+  text-align: left;
+}
+
+a.button {
+  display: inline-block;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  border-radius: 7px;
+  padding: 6px 10px;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.asset-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 8px;
+}

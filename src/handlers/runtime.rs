@@ -1,8 +1,10 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
+use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use worker::Env;
+use worker::{Date, Delay, Env, Headers, Response, ResponseBuilder};
 
 use crate::access::{accessible_projects, resolve_project_key};
 use crate::auth::AuthUser;
@@ -385,6 +387,203 @@ pub async fn list_chat_events(
             "createdAt": e.created_at,
         })).collect::<Vec<_>>(),
     })))
+}
+
+#[derive(Deserialize)]
+struct StreamEventRow {
+    id: i64,
+    kind: String,
+    data: String,
+    created_at: String,
+}
+
+struct AgentStreamState {
+    env: Env,
+    message_id: i64,
+    last_id: i64,
+    started_ms: i64,
+    done: bool,
+}
+
+fn sse_response<S>(stream: S) -> Result<Response, ApiError>
+where
+    S: futures_util::Stream<Item = worker::Result<Vec<u8>>> + 'static,
+{
+    let headers = Headers::new();
+    let _ = headers.set("content-type", "text/event-stream; charset=utf-8");
+    let _ = headers.set("cache-control", "no-cache");
+    let _ = headers.set("connection", "keep-alive");
+    let _ = headers.set("x-accel-buffering", "no");
+    ResponseBuilder::new()
+        .with_headers(headers)
+        .from_stream(stream)
+        .map_err(|e| ApiError::internal(format!("stream: {e}")))
+}
+
+fn agent_event_stream(
+    state: AgentStreamState,
+) -> impl futures_util::Stream<Item = worker::Result<Vec<u8>>> {
+    futures_util::stream::unfold(state, |mut st| async move {
+        if st.done {
+            return None;
+        }
+        let now = Date::now().as_millis() as i64;
+        if now - st.started_ms > 30 * 60 * 1000 {
+            st.done = true;
+            return Some((Ok(b": timeout\n\n".to_vec()), st));
+        }
+        let rows: Vec<StreamEventRow> = all(
+            &st.env,
+            "SELECT id, kind, data, created_at FROM agent_chat_event WHERE message_id = ? AND id > ? ORDER BY id LIMIT 100",
+            &[st.message_id.into(), st.last_id.into()],
+        )
+        .await
+        .unwrap_or_default();
+        let mut chunk = String::new();
+        for row in rows {
+            st.last_id = row.id;
+            let payload = json!({
+                "id": row.id,
+                "messageId": st.message_id,
+                "kind": row.kind,
+                "data": serde_json::from_str::<Value>(&row.data).unwrap_or(Value::Null),
+                "createdAt": row.created_at,
+            });
+            chunk.push_str(&format!("id: {}\ndata: {}\n\n", row.id, payload));
+            if row.kind == "result" || row.kind == "error" {
+                st.done = true;
+            }
+        }
+        if !st.done {
+            let status: Option<Value> = first(
+                &st.env,
+                "SELECT status FROM agent_chat_message WHERE id = ?",
+                &[st.message_id.into()],
+            )
+            .await
+            .ok()
+            .flatten();
+            if let Some(status) =
+                status.and_then(|v| v.get("status").and_then(|s| s.as_str()).map(String::from))
+            {
+                if matches!(status.as_str(), "done" | "failed" | "canceled") {
+                    st.done = true;
+                }
+            }
+        }
+        if chunk.is_empty() && !st.done {
+            Delay::from(Duration::from_millis(500)).await;
+            return Some((Ok(b": ping\n\n".to_vec()), st));
+        }
+        if chunk.is_empty() {
+            return None;
+        }
+        Some((Ok(chunk.into_bytes()), st))
+    })
+}
+
+pub async fn stream_chat_events(
+    env: &Env,
+    user: &AuthUser,
+    project_key: &str,
+    agent_id: i64,
+    message_id: i64,
+    after: i64,
+) -> Result<ApiResponse, ApiError> {
+    let access = resolve_project_key(env, user, project_key).await?;
+    access.require("ai_agents", "read")?;
+    #[derive(Deserialize)]
+    struct AgentRow {
+        id: i64,
+    }
+    let agent: Option<AgentRow> = first(
+        env,
+        "SELECT id FROM agent WHERE id = ? AND team_id = ?",
+        &[agent_id.into(), access.project.team_id.into()],
+    )
+    .await?;
+    if agent.is_none() {
+        return Err(ApiError::not_found("Agent"));
+    }
+    #[derive(Deserialize)]
+    struct MsgRow {
+        id: i64,
+    }
+    let msg: Option<MsgRow> = first(
+        env,
+        "SELECT id FROM agent_chat_message WHERE id = ? AND agent_id = ? AND project_id = ?",
+        &[message_id.into(), agent_id.into(), access.project.id.into()],
+    )
+    .await?;
+    if msg.is_none() {
+        return Err(ApiError::not_found("Chat message"));
+    }
+    let state = AgentStreamState {
+        env: env.clone(),
+        message_id,
+        last_id: after.max(0),
+        started_ms: Date::now().as_millis() as i64,
+        done: false,
+    };
+    let response = sse_response(agent_event_stream(state))?;
+    Ok(ApiResponse::no_content().streaming(response))
+}
+
+pub async fn cancel_chat(
+    env: &Env,
+    user: &AuthUser,
+    project_key: &str,
+    agent_id: i64,
+    message_id: i64,
+) -> Result<ApiResponse, ApiError> {
+    let access = resolve_project_key(env, user, project_key).await?;
+    access.require("ai_agents", "read")?;
+    #[derive(Deserialize)]
+    struct AgentRow {
+        id: i64,
+    }
+    let agent: Option<AgentRow> = first(
+        env,
+        "SELECT id FROM agent WHERE id = ? AND team_id = ?",
+        &[agent_id.into(), access.project.team_id.into()],
+    )
+    .await?;
+    if agent.is_none() {
+        return Err(ApiError::not_found("Agent"));
+    }
+    #[derive(Deserialize)]
+    struct MsgRow {
+        id: i64,
+        status: String,
+    }
+    let msg: Option<MsgRow> = first(
+        env,
+        "SELECT id, status FROM agent_chat_message WHERE id = ? AND agent_id = ? AND project_id = ?",
+        &[message_id.into(), agent_id.into(), access.project.id.into()],
+    )
+    .await?;
+    let msg = msg.ok_or_else(|| ApiError::not_found("Chat message"))?;
+    if !matches!(msg.status.as_str(), "queued" | "running") {
+        return Ok(ApiResponse::no_content());
+    }
+    let result = run(
+        env,
+        "UPDATE agent_chat_message SET status = 'canceled' WHERE id = ? AND agent_id = ? AND project_id = ? AND status IN ('queued', 'running')",
+        &[message_id.into(), agent_id.into(), access.project.id.into()],
+    )
+    .await?;
+    if changes(&result) > 0 {
+        let _ = insert(
+            env,
+            "INSERT INTO agent_chat_event (message_id, kind, data) VALUES (?, 'status', ?)",
+            &[
+                message_id.into(),
+                json!({ "status": "canceled" }).to_string().into(),
+            ],
+        )
+        .await;
+    }
+    Ok(ApiResponse::no_content())
 }
 
 // ---------- MCP (JSON-RPC over HTTP) ----------

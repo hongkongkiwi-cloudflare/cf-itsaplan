@@ -526,6 +526,7 @@ name = "itsaplan-workers"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "futures-util",
  "getrandom",
  "hex",
  "hkdf",
