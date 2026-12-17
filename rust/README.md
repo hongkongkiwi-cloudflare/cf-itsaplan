@@ -123,6 +123,10 @@ A Cron Trigger (`* * * * *`) runs every minute and calls the job runner in
 instance owner with `POST /jobs/run`. Each run executes:
 
 - expired session, API key, OAuth code/token and share link cleanup
+- webhook retries: failed deliveries are stored with their payload and retried
+  with backoff (1, 5, 15 and 60 minutes, up to 5 attempts)
+- due snoozed notifications: the snooze is cleared, the inbox scope moves and
+  the user is notified again by the configured channels
 - auto-archive of stale issues using each project's
   `project_setting.auto_archive` thresholds (`completedDays` / `canceledDays`)
 - cycle rollover: open issues of an ended cycle move to the next cycle, which
@@ -296,7 +300,8 @@ Project extras and account:
 - `GET|PATCH /account/preferences`
 - `GET /me/home/counts`, `POST|DELETE /me/avatar`,
   `GET /avatars/:userId/raw`
-- `GET /push/config`, `GET|POST|DELETE /push/subscriptions`
+- `GET /push/config`, `GET|POST|DELETE /push/subscriptions` (Web Push uses
+  `VAPID_PRIVATE_KEY`, `VAPID_PUBLIC_KEY` and `VAPID_SUBJECT`)
 - `GET /link-preview?url=...`
 - `GET /.well-known/oauth-protected-resource`,
   `GET /.well-known/oauth-authorization-server`, `POST /oauth/register`,
@@ -329,9 +334,10 @@ repository are still not ported or are simplified:
   token-by-token live streaming over a socket is not implemented
 - Document realtime collaboration, document assets and fine-grained document
   access controls
-- Notification delivery by email or Web Push (inbox notifications, preferences
-  and push subscriptions exist; Slack, Discord, Telegram and generic webhooks
-  are delivered)
+- Notification email is sent through a Resend-compatible API (`EMAIL_API_KEY`,
+  `EMAIL_FROM`, `EMAIL_API_BASE`); Web Push is sent directly to browser push
+  services with VAPID. Delivery respects the `emailNotifications` and
+  `pushNotifications` preference flags.
 - Git provider OAuth, webhook PR sync, OIDC/Google sign-in, passkeys and email
   verification
 - Import jobs fetch issues, states, labels and columns from Linear, Trello and

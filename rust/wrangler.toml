@@ -31,3 +31,10 @@ SCIM_TOKEN = "change-me"
 # Put AI_API_KEY as a secret: bunx wrangler secret put AI_API_KEY
 # AI_API_BASE = "https://api.openai.com/v1"
 # AI_MODEL = "gpt-4o-mini"
+# Optional email delivery through a Resend-compatible API.
+# Put EMAIL_API_KEY as a secret: bunx wrangler secret put EMAIL_API_KEY
+# EMAIL_FROM = "It's a Plan <noreply@example.com>"
+# EMAIL_API_BASE = "https://api.resend.com"
+# Optional Web Push (VAPID). Put VAPID_PRIVATE_KEY as a secret.
+# VAPID_PUBLIC_KEY = ""
+# VAPID_SUBJECT = "mailto:admin@example.com"

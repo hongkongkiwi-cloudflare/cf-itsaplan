@@ -30,6 +30,104 @@ struct WebhookRow {
     events: String,
 }
 
+async fn send_hook(url: &str, secret: &str, event: &str, body: &str) -> Result<i64, String> {
+    let signature = sign(secret, body);
+    let mut headers = Headers::new();
+    let _ = headers.set("content-type", "application/json");
+    let _ = headers.set("x-itsaplan-event", event);
+    let _ = headers.set("x-itsaplan-signature", &format!("sha256={signature}"));
+    let _ = headers.set("user-agent", "itsaplan-webhooks/0.1");
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_headers(headers)
+        .with_body(Some(JsValue::from_str(body)));
+    let request = WorkerRequest::new_with_init(url, &init).map_err(|e| e.to_string())?;
+    let resp = Fetch::Request(request)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(resp.status_code() as i64)
+}
+
+fn retry_minutes(attempts: i64) -> i64 {
+    match attempts {
+        1 => 1,
+        2 => 5,
+        3 => 15,
+        _ => 60,
+    }
+}
+
+async fn record_attempt(
+    env: &Env,
+    id: i64,
+    attempts: i64,
+    response_code: Option<i64>,
+    error: Option<String>,
+) {
+    let ok = matches!(response_code, Some(code) if (200..300).contains(&code));
+    if ok {
+        let _ = run(
+            env,
+            "UPDATE webhook_delivery SET status = 'delivered', attempts = ?, response_code = ?, error = NULL, next_retry_at = NULL WHERE id = ?",
+            &[attempts.into(), response_code.unwrap_or(0).into(), id.into()],
+        )
+        .await;
+        return;
+    }
+    let exhausted = attempts >= 5;
+    let status = if exhausted { "failed" } else { "pending" };
+    let delay = format!("+{} minutes", retry_minutes(attempts));
+    let _ = run(
+        env,
+        "UPDATE webhook_delivery SET status = ?, attempts = ?, response_code = ?, error = ?, next_retry_at = CASE WHEN ? >= 5 THEN NULL ELSE strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?) END WHERE id = ?",
+        &[
+            status.into(),
+            attempts.into(),
+            response_code.into(),
+            error.into(),
+            attempts.into(),
+            delay.into(),
+            id.into(),
+        ],
+    )
+    .await;
+}
+
+#[derive(Deserialize)]
+struct DeliveryRow {
+    id: i64,
+    url: String,
+    secret: String,
+    event: String,
+    payload: Option<String>,
+    attempts: i64,
+    status: String,
+}
+
+pub async fn attempt_delivery(env: &Env, id: i64) {
+    let row: Option<DeliveryRow> = match first(
+        env,
+        "SELECT d.id, w.url, w.secret, d.event, d.payload, d.attempts, d.status FROM webhook_delivery d JOIN webhook w ON w.id = d.webhook_id WHERE d.id = ?",
+        &[id.into()],
+    )
+    .await
+    {
+        Ok(row) => row,
+        Err(_) => None,
+    };
+    let Some(row) = row else { return };
+    if row.status == "delivered" || row.status == "failed" {
+        return;
+    }
+    let body = row.payload.unwrap_or_default();
+    let attempts = row.attempts + 1;
+    match send_hook(&row.url, &row.secret, &row.event, &body).await {
+        Ok(code) => record_attempt(env, row.id, attempts, Some(code), None).await,
+        Err(err) => record_attempt(env, row.id, attempts, None, Some(err)).await,
+    }
+}
+
 async fn dispatch_webhooks(env: &Env, project_id: i64, event: &str, data: Value) {
     let hooks: Vec<WebhookRow> = match all(
         env,
@@ -54,45 +152,35 @@ async fn dispatch_webhooks(env: &Env, project_id: i64, event: &str, data: Value)
             "createdAt": chrono_like_now(),
         })
         .to_string();
-        let signature = sign(&hook.secret, &body);
-        let mut headers = Headers::new();
-        let _ = headers.set("content-type", "application/json");
-        let _ = headers.set("x-itsaplan-event", event);
-        let _ = headers.set("x-itsaplan-signature", &format!("sha256={signature}"));
-        let _ = headers.set("user-agent", "itsaplan-webhooks/0.1");
-        let mut init = RequestInit::new();
-        init.with_method(Method::Post)
-            .with_headers(headers)
-            .with_body(Some(JsValue::from_str(&body)));
-        let result = match WorkerRequest::new_with_init(&hook.url, &init) {
-            Ok(request) => Fetch::Request(request).send().await,
-            Err(e) => Err(e),
+        let id = match insert(
+            env,
+            "INSERT INTO webhook_delivery (webhook_id, event, status, payload, attempts) VALUES (?, ?, 'pending', ?, 0)",
+            &[hook.id.into(), event.into(), body.into()],
+        )
+        .await
+        {
+            Ok(id) => id,
+            Err(_) => continue,
         };
-        match result {
-            Ok(mut resp) => {
-                let code = resp.status_code() as i64;
-                let status = if (200..300).contains(&code) {
-                    "delivered"
-                } else {
-                    "failed"
-                };
-                let _ = run(
-                    env,
-                    "INSERT INTO webhook_delivery (webhook_id, event, status, response_code) VALUES (?, ?, ?, ?)",
-                    &[hook.id.into(), event.into(), status.into(), code.into()],
-                )
-                .await;
-            }
-            Err(e) => {
-                let _ = run(
-                    env,
-                    "INSERT INTO webhook_delivery (webhook_id, event, status, error) VALUES (?, ?, 'failed', ?)",
-                    &[hook.id.into(), event.into(), e.to_string().into()],
-                )
-                .await;
-            }
-        }
+        attempt_delivery(env, id).await;
     }
+}
+
+pub async fn retry_due_webhooks(env: &Env) -> Result<(), ApiError> {
+    #[derive(Deserialize)]
+    struct Row {
+        id: i64,
+    }
+    let rows: Vec<Row> = all(
+        env,
+        "SELECT id FROM webhook_delivery WHERE status = 'pending' AND next_retry_at IS NOT NULL AND next_retry_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now') ORDER BY id LIMIT 50",
+        &[],
+    )
+    .await?;
+    for row in rows {
+        attempt_delivery(env, row.id).await;
+    }
+    Ok(())
 }
 
 fn chrono_like_now() -> String {
@@ -164,7 +252,7 @@ pub async fn handle_webhook_event(env: &Env, project_id: i64, event: &str, issue
 
 // ---------- Link previews ----------
 
-fn is_private_host(host: &str) -> bool {
+pub fn is_private_host(host: &str) -> bool {
     let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
     if h == "localhost"
         || h.ends_with(".local")

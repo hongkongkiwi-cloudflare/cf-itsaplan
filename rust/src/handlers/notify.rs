@@ -158,10 +158,68 @@ async fn create_rows(
         {
             any = true;
             let _ = crate::handlers::extras::bump_inbox(env, project_id, user_id).await;
+            deliver_user(env, user_id, title, body).await;
         }
     }
     if any {
         deliver_integrations(env, project_id, title, body).await;
+    }
+}
+
+async fn channel_allowed(env: &Env, user_id: &str, channel: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Row {
+        preferences: String,
+    }
+    let row: Option<Row> = first(
+        env,
+        "SELECT preferences FROM user_preference WHERE user_id = ?",
+        &[user_id.into()],
+    )
+    .await
+    .ok()
+    .flatten();
+    let Some(row) = row else { return true };
+    let prefs: Value = serde_json::from_str(&row.preferences).unwrap_or_else(|_| json!({}));
+    let keys: [&str; 2] = match channel {
+        "email" => ["emailNotifications", "email"],
+        _ => ["pushNotifications", "push"],
+    };
+    for key in keys {
+        if let Some(value) = prefs.get(key).and_then(|v| v.as_bool()) {
+            if !value {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub async fn deliver_user(env: &Env, user_id: &str, title: &str, body: &str) {
+    if channel_allowed(env, user_id, "push").await {
+        crate::handlers::push::send_to_user(env, user_id, title, body).await;
+    }
+    if channel_allowed(env, user_id, "email").await && crate::handlers::push::email_configured(env).await {
+        #[derive(Deserialize)]
+        struct Row {
+            email: String,
+        }
+        let row: Option<Row> = first(
+            env,
+            "SELECT email FROM \"user\" WHERE id = ?",
+            &[user_id.into()],
+        )
+        .await
+        .ok()
+        .flatten();
+        if let Some(row) = row {
+            let text = if body.is_empty() {
+                title.to_string()
+            } else {
+                format!("{title}\n\n{body}")
+            };
+            crate::handlers::push::send_email(env, &row.email, title, &text).await;
+        }
     }
 }
 

@@ -214,6 +214,42 @@ pub async fn run_scheduled(env: &Env) {
     if let Err(e) = process_agent_chats(env).await {
         worker::console_error!("scheduled agent chats failed: {}", e.message);
     }
+    if let Err(e) = crate::handlers::platform::retry_due_webhooks(env).await {
+        worker::console_error!("scheduled webhook retries failed: {}", e.message);
+    }
+    if let Err(e) = notify_due_snoozes(env).await {
+        worker::console_error!("scheduled snooze reminders failed: {}", e.message);
+    }
+}
+
+async fn notify_due_snoozes(env: &Env) -> Result<(), crate::error::ApiError> {
+    #[derive(Deserialize)]
+    struct Row {
+        id: i64,
+        user_id: String,
+        project_id: Option<i64>,
+        title: String,
+        body: String,
+    }
+    let rows: Vec<Row> = all(
+        env,
+        "SELECT id, user_id, project_id, title, body FROM notification WHERE snoozed_until IS NOT NULL AND snoozed_until <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AND read_at IS NULL AND snooze_notified_at IS NULL LIMIT 100",
+        &[],
+    )
+    .await?;
+    for row in rows {
+        run(
+            env,
+            "UPDATE notification SET snoozed_until = NULL, snooze_notified_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+            &[row.id.into()],
+        )
+        .await?;
+        if let Some(pid) = row.project_id {
+            let _ = crate::handlers::extras::bump_inbox(env, pid, &row.user_id).await;
+        }
+        crate::handlers::notify::deliver_user(env, &row.user_id, &row.title, &row.body).await;
+    }
+    Ok(())
 }
 
 async fn cleanup_expired(env: &Env) -> Result<(), crate::error::ApiError> {

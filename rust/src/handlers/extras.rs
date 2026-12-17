@@ -1236,8 +1236,9 @@ pub async fn bump_inbox(env: &Env, project_id: i64, user_id: &str) -> Result<(),
     crate::handlers::bump_scope(env, &format!("inbox:{project_id}:{user_id}"), project_id).await
 }
 
-pub async fn push_config() -> ApiResponse {
-    ApiResponse::ok(json!({ "enabled": false, "vapidPublicKey": "" }))
+pub async fn push_config(env: &Env) -> ApiResponse {
+    let config = crate::handlers::push::config(env);
+    ApiResponse::ok(json!({ "enabled": config.enabled, "vapidPublicKey": config.public_key }))
 }
 
 pub async fn list_push_subscriptions(env: &Env, user: &AuthUser) -> Result<ApiResponse, ApiError> {

@@ -1174,7 +1174,7 @@ async fn dispatch(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
         ("GET", ["avatars", user_id, "raw"]) => {
             return extras::get_avatar_raw(env, user_id).await;
         }
-        ("GET", ["push", "config"]) => return Ok(extras::push_config().await),
+        ("GET", ["push", "config"]) => return Ok(extras::push_config(env).await),
         ("GET", ["push", "subscriptions"]) => {
             let user = auth::require_auth(env, req).await?;
             return extras::list_push_subscriptions(env, &user).await;

@@ -17,6 +17,10 @@ hmac = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 hex = "0.4"
 getrandom = { version = "0.2", features = ["js"] }
+p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdh", "ecdsa", "std"] }
+aes-gcm = "0.10"
+hkdf = "0.12"
+js-sys = "0.3"
 
 [profile.release]
 opt-level = "s"

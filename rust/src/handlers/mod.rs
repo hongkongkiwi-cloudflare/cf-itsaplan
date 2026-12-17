@@ -7,6 +7,7 @@ pub mod notify;
 pub mod oauth;
 pub mod platform;
 pub mod projects;
+pub mod push;
 pub mod runtime;
 pub mod sync;
 pub mod workspaces;
