@@ -421,26 +421,93 @@ async function renderNotes() {
   });
 }
 
+function chartSvg(series) {
+  const width = 340;
+  const height = 150;
+  const pad = 18;
+  const maxValue = Math.max(1, ...series.flatMap((s) => s.values));
+  const count = Math.max(1, ...series.map((s) => s.values.length));
+  const x = (index) => (count === 1 ? width / 2 : pad + (index * (width - pad * 2)) / (count - 1));
+  const y = (value) => height - pad - (value / maxValue) * (height - pad * 2);
+  const lines = series
+    .map((s) => {
+      const points = s.values.map((value, index) => `${x(index).toFixed(1)},${y(value).toFixed(1)}`).join(' ');
+      return `<polyline fill="none" stroke="${esc(s.color)}" stroke-width="2" points="${points}" />`;
+    })
+    .join('');
+  const dots = series
+    .flatMap((s) => s.values.map((value, index) => `<circle cx="${x(index).toFixed(1)}" cy="${y(value).toFixed(1)}" r="2" fill="${esc(s.color)}" />`))
+    .join('');
+  const grid = [0, 0.5, 1]
+    .map((f) => `<line x1="${pad}" x2="${width - pad}" y1="${y(maxValue * f).toFixed(1)}" y2="${y(maxValue * f).toFixed(1)}" stroke="currentColor" stroke-opacity="0.12" />`)
+    .join('');
+  const legend = series
+    .map((s) => `<span class="legend-item"><i style="background:${esc(s.color)}"></i>${esc(s.name)}</span>`)
+    .join('');
+  return `<div class="chart">
+    <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="${esc(series.map((s) => s.name).join(', '))} chart">
+      ${grid}${lines}${dots}
+      <text x="${pad}" y="${height - 4}" font-size="9" fill="currentColor" opacity="0.6">0</text>
+      <text x="${width - pad}" y="${height - 4}" font-size="9" text-anchor="end" fill="currentColor" opacity="0.6">${maxValue}</text>
+    </svg>
+    <div class="chart-legend">${legend}</div>
+  </div>`;
+}
+
+function barsHtml(list) {
+  const items = list || [];
+  const max = Math.max(1, ...items.map((r) => r.count || 0));
+  if (!items.length) return '<p class="muted">None</p>';
+  return items
+    .map(
+      (r) =>
+        `<div class="bar-row"><span class="bar-label">${esc(r.name)}</span><span class="bar-track"><span class="bar-fill" style="width:${Math.round(((r.count || 0) / max) * 100)}%"></span></span><span class="bar-count">${r.count}</span></div>`
+    )
+    .join('');
+}
+
 async function renderAnalytics() {
   const pathKey = encodeURIComponent(state.current.project.pathKey);
-  const [stats, breakdown, pulse] = await Promise.all([
+  const [stats, breakdown, pulse, throughput, burnup] = await Promise.all([
     api(`/projects/${pathKey}/analytics/stats`),
     api(`/projects/${pathKey}/analytics/breakdown`),
-    api(`/projects/${pathKey}/analytics/pulse`),
+    api(`/projects/${pathKey}/analytics/pulse?days=14`),
+    api(`/projects/${pathKey}/analytics/throughput?days=14`),
+    api(`/projects/${pathKey}/analytics/burnup?days=14`),
   ]);
-  const rows = (list) => (list || []).map((r) => `<div class="row spread"><span>${esc(r.name)}</span><span>${r.count}</span></div>`).join('') || '<p class="muted">None</p>';
+  const pulseDays = (pulse || []).map((p) => p.day);
+  const burnupDays = (burnup || []).map((p) => p.day);
+  const freshChart = pulseDays.length
+    ? chartSvg([
+        { name: 'Created', color: '#6366f1', values: pulse.map((p) => p.created) },
+        { name: 'Completed', color: '#10b981', values: pulse.map((p) => p.completed) },
+      ])
+    : '<p class="muted">No data</p>';
+  const throughputChart = (throughput || []).length
+    ? chartSvg([{ name: 'Completed', color: '#10b981', values: throughput.map((p) => p.completed) }])
+    : '<p class="muted">No data</p>';
+  const burnupChart = burnupDays.length
+    ? chartSvg([
+        { name: 'Created', color: '#6366f1', values: burnup.map((p) => p.created) },
+        { name: 'Completed', color: '#10b981', values: burnup.map((p) => p.completed) },
+      ])
+    : '<p class="muted">No data</p>';
   $('panel').innerHTML = `
     <div class="stack">
       <h3>Analytics</h3>
       <div class="grid-2">
         <div class="comment"><strong>Totals</strong><p>Total ${stats.total} · Open ${stats.open} · Completed ${stats.completed} · Canceled ${stats.canceled} · Archived ${stats.archived}</p></div>
-        <div class="comment"><strong>Pulse (last 14 days)</strong>${(pulse || []).map((p) => `<div class="row spread"><span>${esc(p.day)}</span><span>+${p.created} / ✓${p.completed}</span></div>`).join('') || '<p class="muted">No data</p>'}</div>
+        <div class="comment"><strong>Pulse (last 14 days)</strong>${freshChart}</div>
       </div>
       <div class="grid-2">
-        <div class="comment"><strong>By column</strong>${rows(breakdown.byColumn)}</div>
-        <div class="comment"><strong>By priority</strong>${rows(breakdown.byPriority)}</div>
-        <div class="comment"><strong>By type</strong>${rows(breakdown.byType)}</div>
-        <div class="comment"><strong>By assignee</strong>${rows(breakdown.byAssignee)}</div>
+        <div class="comment"><strong>Throughput (last 14 days)</strong>${throughputChart}</div>
+        <div class="comment"><strong>Burnup (last 14 days)</strong>${burnupChart}</div>
+      </div>
+      <div class="grid-2">
+        <div class="comment"><strong>By column</strong>${barsHtml(breakdown.byColumn)}</div>
+        <div class="comment"><strong>By priority</strong>${barsHtml(breakdown.byPriority)}</div>
+        <div class="comment"><strong>By type</strong>${barsHtml(breakdown.byType)}</div>
+        <div class="comment"><strong>By assignee</strong>${barsHtml(breakdown.byAssignee)}</div>
       </div>
     </div>`;
 }

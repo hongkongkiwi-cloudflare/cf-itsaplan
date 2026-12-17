@@ -511,3 +511,13 @@ label {
     box-shadow: -8px 0 24px rgba(16, 24, 40, 0.12);
   }
 }
+
+.chart svg { width: 100%; height: auto; display: block; }
+.chart-legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px; margin-top: 6px; }
+.legend-item { display: inline-flex; align-items: center; gap: 4px; }
+.legend-item i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+.bar-row { display: grid; grid-template-columns: minmax(60px, 1fr) 2fr auto; gap: 8px; align-items: center; margin: 4px 0; font-size: 13px; }
+.bar-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar-track { background: rgba(127, 127, 127, 0.18); height: 8px; border-radius: 4px; overflow: hidden; display: block; }
+.bar-fill { background: #6366f1; height: 100%; display: block; }
+.bar-count { font-variant-numeric: tabular-nums; }
