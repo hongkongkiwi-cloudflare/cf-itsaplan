@@ -16,7 +16,8 @@ use worker::{
 use crate::access::{accessible_projects, resolve_project_key};
 use crate::error::ApiError;
 use crate::handlers::{
-    background, docs, extras, fields, issues, oauth, passkey, platform, projects, runtime, sync,
+    background, docs, extras, fields, git, issues, oauth, passkey, platform, projects, runtime,
+    sync,
     workspaces,
 };
 use crate::util::{first, parse_id, var, ApiResponse};
@@ -1662,6 +1663,32 @@ async fn dispatch(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
             let repo_id = parse_id(id, "repository")?;
             return extras::disconnect_project_repository(env, &access, repo_id).await;
         }
+        ("POST", ["projects", project_key, "repositories", id, "sync"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let access = resolve_project_key(env, &user, project_key).await?;
+            let repo_id = parse_id(id, "repository")?;
+            return git::sync_repository(env, &access, repo_id).await;
+        }
+
+        // Git provider OAuth and webhooks
+        ("GET", ["teams", id, "git-connections"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let team_id = parse_id(id, "team")?;
+            return git::list_connections(env, &user, team_id).await;
+        }
+        ("GET", ["teams", id, "git-connections", "oauth", "start"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let team_id = parse_id(id, "team")?;
+            return git::oauth_start(env, req, &user, team_id).await;
+        }
+        ("DELETE", ["teams", id, "git-connections", conn_id]) => {
+            let user = auth::require_auth(env, req).await?;
+            let team_id = parse_id(id, "team")?;
+            let connection_id = parse_id(conn_id, "git connection")?;
+            return git::delete_connection(env, &user, team_id, connection_id).await;
+        }
+        ("GET", ["git", "oauth", "callback"]) => return git::oauth_callback(env, req).await,
+        ("POST", ["webhooks", "github"]) => return git::github_webhook(env, req).await,
 
         _ => {}
     }
@@ -1717,6 +1744,8 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> worker::Result<Resp
         "sec-fetch-site",
         "host",
         "content-type",
+        "x-hub-signature-256",
+        "x-github-event",
     ] {
         if let Ok(Some(value)) = worker_headers.get(name) {
             headers.insert(name.to_string(), value);

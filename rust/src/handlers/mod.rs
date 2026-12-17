@@ -2,6 +2,7 @@ pub mod background;
 pub mod docs;
 pub mod extras;
 pub mod fields;
+pub mod git;
 pub mod issues;
 pub mod notify;
 pub mod oauth;

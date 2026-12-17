@@ -286,7 +286,13 @@ Project extras and account:
   `GET /projects/:projectKey/import-jobs/export`,
   `GET /import-jobs/:id`, `POST /import-jobs/:id/pause|resume|cancel`
 - `GET|POST /projects/:projectKey/repositories`,
-  `DELETE /projects/:projectKey/repositories/:id`
+  `DELETE /projects/:projectKey/repositories/:id`,
+  `POST /projects/:projectKey/repositories/:id/sync`
+- `GET /teams/:id/git-connections`,
+  `GET /teams/:id/git-connections/oauth/start`,
+  `DELETE /teams/:id/git-connections/:id`
+- `GET /git/oauth/callback`, `POST /webhooks/github` (GitHub OAuth and
+  `pull_request` webhook PR sync)
 - `GET|POST /teams/:id/ai-agents`, `GET|PATCH|DELETE /teams/:id/ai-agents/:id`,
   `PUT /teams/:id/ai-agents/:id/projects`,
   `POST /teams/:id/ai-agents/:id/regenerate-key`,
@@ -357,7 +363,6 @@ repository are still not ported or are simplified:
   `EMAIL_FROM`, `EMAIL_API_BASE`); Web Push is sent directly to browser push
   services with VAPID. Delivery respects the `emailNotifications` and
   `pushNotifications` preference flags.
-- Git provider OAuth and webhook PR sync
 - Import jobs fetch issues, states, labels and columns from Linear, Trello and
   Plane and create issues, labels and columns; status mapping is simplified
 - Chart rendering in the web UI (analytics endpoints return the data)

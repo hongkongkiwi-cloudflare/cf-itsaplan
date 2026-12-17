@@ -49,3 +49,7 @@ SCIM_TOKEN = "change-me"
 # OIDC_ISSUER = ""
 # OIDC_CLIENT_ID = ""
 # OIDC_LABEL = "OIDC"
+# GitHub OAuth for repository connections and pull request sync.
+# Put GITHUB_CLIENT_SECRET and GITHUB_WEBHOOK_SECRET as Worker secrets.
+# GITHUB_CLIENT_ID = ""
+# The callback URL is <origin>/git/oauth/callback.
