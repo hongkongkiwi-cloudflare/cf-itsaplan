@@ -16,7 +16,8 @@ use worker::{
 use crate::access::{accessible_projects, resolve_project_key};
 use crate::error::ApiError;
 use crate::handlers::{
-    background, docs, extras, fields, issues, oauth, platform, projects, runtime, sync, workspaces,
+    background, docs, extras, fields, issues, oauth, passkey, platform, projects, runtime, sync,
+    workspaces,
 };
 use crate::util::{first, parse_id, var, ApiResponse};
 
@@ -255,6 +256,7 @@ async fn dispatch(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
                 "google": google,
                 "oidc": oidc,
                 "oidcLabel": var(env, "OIDC_LABEL").unwrap_or_else(|| "OIDC".into()),
+                "passkeys": true,
                 "hasUsers": has_users,
             })));
         }
@@ -274,6 +276,29 @@ async fn dispatch(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
         }
         ("POST", ["api", "auth", "reset-password"]) => {
             return auth::reset_password(env, req).await;
+        }
+        ("POST", ["api", "auth", "passkey", "login", "options"]) => {
+            return passkey::login_options(env, req).await;
+        }
+        ("POST", ["api", "auth", "passkey", "login", "verify"]) => {
+            return passkey::login_verify(env, req).await;
+        }
+        ("POST", ["api", "auth", "passkey", "register", "options"]) => {
+            let user = auth::require_auth(env, req).await?;
+            return passkey::register_options(env, req, &user).await;
+        }
+        ("POST", ["api", "auth", "passkey", "register", "verify"]) => {
+            let user = auth::require_auth(env, req).await?;
+            return passkey::register_verify(env, req, &user).await;
+        }
+        ("GET", ["account", "passkeys"]) => {
+            let user = auth::require_auth(env, req).await?;
+            return passkey::list_passkeys(env, &user).await;
+        }
+        ("DELETE", ["account", "passkeys", id]) => {
+            let user = auth::require_auth(env, req).await?;
+            let passkey_id = parse_id(id, "passkey")?;
+            return passkey::delete_passkey(env, &user, passkey_id).await;
         }
         ("GET", ["api", "auth", "oauth", provider]) => {
             return auth::oauth_start(env, req, provider).await;

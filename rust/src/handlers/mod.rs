@@ -5,6 +5,7 @@ pub mod fields;
 pub mod issues;
 pub mod notify;
 pub mod oauth;
+pub mod passkey;
 pub mod platform;
 pub mod projects;
 pub mod push;

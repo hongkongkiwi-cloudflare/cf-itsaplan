@@ -94,6 +94,10 @@ Without it, agent messages stay queued for an external runner using the
   `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`, or `OIDC_ISSUER`,
   `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` and `OIDC_LABEL`. The callback is
   `<origin>/api/auth/oauth/<provider>/callback`.
+- Passkeys (WebAuthn, ES256) can be registered and used to sign in:
+  `POST /api/auth/passkey/register/options|verify`, `POST /api/auth/passkey/login/options|verify`.
+  Passkeys are listed and removed with `GET /account/passkeys` and
+  `DELETE /account/passkeys/:id`.
 - MCP clients can use OAuth 2.1 with PKCE: dynamic registration at
   `POST /oauth/register`, authorization at `GET /oauth/authorize`, and a
   bearer token (`oa_…`) from `POST /oauth/token`. Metadata is served under
@@ -166,6 +170,9 @@ System and auth:
   `POST /api/auth/forgot-password`, `POST /api/auth/reset-password`
 - `GET /api/auth/oauth/:provider`, `GET /api/auth/oauth/:provider/callback`
   (`provider` is `google` or `oidc`)
+- `POST /api/auth/passkey/register/options|verify`,
+  `POST /api/auth/passkey/login/options|verify`,
+  `GET /account/passkeys`, `DELETE /account/passkeys/:id`
 - `GET /me`
 - `GET|POST /account/api-keys`, `DELETE /account/api-keys/:id`
 
@@ -351,7 +358,6 @@ repository are still not ported or are simplified:
   services with VAPID. Delivery respects the `emailNotifications` and
   `pushNotifications` preference flags.
 - Git provider OAuth and webhook PR sync
-- Passkeys (WebAuthn)
 - Import jobs fetch issues, states, labels and columns from Linear, Trello and
   Plane and create issues, labels and columns; status mapping is simplified
 - Chart rendering in the web UI (analytics endpoints return the data)
