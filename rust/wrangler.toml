@@ -38,3 +38,14 @@ SCIM_TOKEN = "change-me"
 # Optional Web Push (VAPID). Put VAPID_PRIVATE_KEY as a secret.
 # VAPID_PUBLIC_KEY = ""
 # VAPID_SUBJECT = "mailto:admin@example.com"
+# Public web origin used in verification and reset links.
+# APP_URL = "http://localhost:8787"
+# Return email verification and reset tokens in API responses when no email
+# API is configured. Use only in local development.
+# AUTH_DEV_TOKENS = "false"
+# REQUIRE_EMAIL_VERIFICATION = "false"
+# Optional Google / OIDC sign-in. Put the secrets as Worker secrets.
+# GOOGLE_CLIENT_ID = ""
+# OIDC_ISSUER = ""
+# OIDC_CLIENT_ID = ""
+# OIDC_LABEL = "OIDC"

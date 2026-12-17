@@ -86,6 +86,14 @@ Without it, agent messages stay queued for an external runner using the
   The cookie is `HttpOnly`, `SameSite=Lax`, and `Secure` on HTTPS.
 - API keys (`sk_…`) are shown once, stored hashed, and accepted through
   `x-api-key` or `Authorization: Bearer`.
+- Email verification and password reset use single-use hashed tokens in
+  `email_token`. Links are sent through the email API when configured; set
+  `AUTH_DEV_TOKENS=true` to return the token in the API response while no email
+  API is configured.
+- Google and generic OIDC sign-in use the authorization code flow: set
+  `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`, or `OIDC_ISSUER`,
+  `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` and `OIDC_LABEL`. The callback is
+  `<origin>/api/auth/oauth/<provider>/callback`.
 - MCP clients can use OAuth 2.1 with PKCE: dynamic registration at
   `POST /oauth/register`, authorization at `GET /oauth/authorize`, and a
   bearer token (`oa_…`) from `POST /oauth/token`. Metadata is served under
@@ -154,6 +162,10 @@ System and auth:
 - `GET /health`, `GET /auth-config`, `GET /embed-sites`
 - `POST /api/auth/sign-up/email`, `POST /api/auth/sign-in/email`,
   `POST /api/auth/sign-out`, `GET /api/auth/get-session`
+- `POST /api/auth/send-verification-email`, `GET|POST /api/auth/verify-email`,
+  `POST /api/auth/forgot-password`, `POST /api/auth/reset-password`
+- `GET /api/auth/oauth/:provider`, `GET /api/auth/oauth/:provider/callback`
+  (`provider` is `google` or `oidc`)
 - `GET /me`
 - `GET|POST /account/api-keys`, `DELETE /account/api-keys/:id`
 
@@ -338,8 +350,8 @@ repository are still not ported or are simplified:
   `EMAIL_FROM`, `EMAIL_API_BASE`); Web Push is sent directly to browser push
   services with VAPID. Delivery respects the `emailNotifications` and
   `pushNotifications` preference flags.
-- Git provider OAuth, webhook PR sync, OIDC/Google sign-in, passkeys and email
-  verification
+- Git provider OAuth and webhook PR sync
+- Passkeys (WebAuthn)
 - Import jobs fetch issues, states, labels and columns from Linear, Trello and
   Plane and create issues, labels and columns; status mapping is simplified
 - Chart rendering in the web UI (analytics endpoints return the data)

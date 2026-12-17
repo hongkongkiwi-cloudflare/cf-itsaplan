@@ -239,15 +239,22 @@ async fn dispatch(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
                 .map(|r| r.n)
                 .unwrap_or(0)
                 > 0;
+            let google = auth::oidc_enabled(env, "google");
+            let oidc = auth::oidc_enabled(env, "oidc");
             return Ok(ApiResponse::ok(json!({
-                "registration": if has_users { "open" } else { "open" },
+                "registration": "open",
                 "magicLink": false,
-                "requireEmailVerification": false,
-                "emailEnabled": false,
+                "requireEmailVerification": matches!(
+                    var(env, "REQUIRE_EMAIL_VERIFICATION")
+                        .map(|v| v.trim().to_lowercase())
+                        .as_deref(),
+                    Some("1") | Some("true") | Some("yes")
+                ),
+                "emailEnabled": worker::Env::var(env, "EMAIL_API_KEY").is_ok(),
                 "emailPassword": true,
-                "google": false,
-                "oidc": false,
-                "oidcLabel": "",
+                "google": google,
+                "oidc": oidc,
+                "oidcLabel": var(env, "OIDC_LABEL").unwrap_or_else(|| "OIDC".into()),
                 "hasUsers": has_users,
             })));
         }
@@ -256,6 +263,24 @@ async fn dispatch(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
         // Auth
         ("POST", ["api", "auth", "sign-up", "email"]) => return auth::sign_up(env, req).await,
         ("POST", ["api", "auth", "sign-in", "email"]) => return auth::sign_in(env, req).await,
+        ("POST", ["api", "auth", "send-verification-email"]) => {
+            return auth::send_verification_email(env, req).await;
+        }
+        ("GET", ["api", "auth", "verify-email"]) | ("POST", ["api", "auth", "verify-email"]) => {
+            return auth::verify_email(env, req).await;
+        }
+        ("POST", ["api", "auth", "forgot-password"]) => {
+            return auth::forgot_password(env, req).await;
+        }
+        ("POST", ["api", "auth", "reset-password"]) => {
+            return auth::reset_password(env, req).await;
+        }
+        ("GET", ["api", "auth", "oauth", provider]) => {
+            return auth::oauth_start(env, req, provider).await;
+        }
+        ("GET", ["api", "auth", "oauth", provider, "callback"]) => {
+            return auth::oauth_callback(env, req, provider).await;
+        }
         ("POST", ["api", "auth", "sign-out"]) => return auth::sign_out(env, req).await,
         ("GET", ["api", "auth", "get-session"]) => return auth::get_session(env, req).await,
         ("GET", ["me"]) => return auth::me(env, req).await,
