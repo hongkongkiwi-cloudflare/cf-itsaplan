@@ -63,7 +63,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
 const TENANT_SELECT: &str = "SELECT id, name, mode, binding_name, database_id, storage_used_bytes, storage_limit_bytes, storage_status, storage_checked_at, created_at, updated_at FROM tenant";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all(serialize = "camelCase", deserialize = "snake_case"))]
 pub struct TenantRow {
     pub id: String,
     pub name: String,
