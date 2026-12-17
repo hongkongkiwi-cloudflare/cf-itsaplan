@@ -1694,7 +1694,7 @@ pub async fn create_share(
     .await?;
     Ok(ApiResponse::created(json!({
         "token": token,
-        "url": format!("/share/issue/{token}"),
+        "url": format!("/s/{token}"),
         "expiresAt": body.expires_at,
     })))
 }

@@ -3,11 +3,16 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>It's a Plan — Cloudflare Workers</title>
+    <title>It's a Plan</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>
     <div id="toast" class="toast hidden"></div>
+
+    <section id="public-view" class="public hidden"></section>
 
     <section id="auth-view" class="auth hidden">
       <div class="auth-card">
@@ -46,6 +51,7 @@
         <div class="sidebar-head">
           <span class="logo">◆</span>
           <strong>It's a Plan</strong>
+          <button id="theme-toggle" class="icon-btn" type="button" title="Toggle dark mode" aria-label="Toggle dark mode">◐</button>
         </div>
         <div class="sidebar-section">
           <div class="section-title">Projects</div>
@@ -53,7 +59,7 @@
         </div>
         <div class="sidebar-section">
           <div class="section-title">Manage</div>
-          <div class="stack compact">
+          <div class="stack compact nav-list">
             <button data-nav="workspaces" type="button">Workspaces</button>
             <button data-nav="teams" type="button">Teams</button>
             <button data-nav="git" type="button">Git connections</button>
@@ -79,11 +85,11 @@
 
       <main class="main">
         <header class="topbar">
-          <div>
+          <div class="project-heading">
             <h2 id="project-title">Select a project</h2>
             <span id="project-key" class="muted"></span>
           </div>
-          <nav class="tabs" id="main-tabs">
+          <nav class="tabs main-tabs" id="main-tabs">
             <button class="tab active" data-tab="board" type="button">Board</button>
             <button class="tab" data-tab="cycles" type="button">Cycles</button>
             <button class="tab" data-tab="initiatives" type="button">Initiatives</button>
@@ -94,7 +100,7 @@
             <button class="tab" data-tab="members" type="button">Members</button>
             <button class="tab" data-tab="mcp" type="button">MCP</button>
             <button class="tab" data-tab="analytics" type="button">Analytics</button>
-            <button class="tab" data-tab="notifications" type="button">Notifications</button>
+            <button class="tab" data-tab="notifications" type="button">Inbox</button>
             <button class="tab" data-tab="settings" type="button">Settings</button>
           </nav>
           <button id="refresh-btn" type="button">Refresh</button>

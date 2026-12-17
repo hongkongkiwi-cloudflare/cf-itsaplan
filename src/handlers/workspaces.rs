@@ -1034,7 +1034,7 @@ pub async fn create_invite(
         "token": token,
         "email": email,
         "role": role,
-        "acceptUrl": format!("/invites/{token}"),
+        "acceptUrl": format!("/invite/{token}"),
     })))
 }
 

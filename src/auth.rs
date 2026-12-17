@@ -369,11 +369,20 @@ pub async fn sign_up(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> 
                 base_url(env, &req.origin),
                 verify_token
             );
-            let _ = crate::handlers::push::send_email(
+            let text = format!(
+                "Hello {name},\n\nVerify your email address: {link}\n\nThe link expires in 24 hours."
+            );
+            let vars = vec![
+                ("name".to_string(), name.clone()),
+                ("link".to_string(), link.clone()),
+            ];
+            let _ = crate::handlers::email_templates::send_template(
                 env,
                 &email,
+                "verify_email",
+                &vars,
                 "Verify your email",
-                &format!("Hello {name},\n\nVerify your email address: {link}\n\nThe link expires in 24 hours."),
+                &text,
             )
             .await;
         }
@@ -688,8 +697,19 @@ pub async fn send_verification_email(env: &Env, req: &HttpReq) -> Result<ApiResp
         "Hello {},\n\nVerify your email address: {link}\n\nThe link expires in 24 hours.",
         user.name
     );
-    let sent =
-        crate::handlers::push::send_email(env, &user.email, "Verify your email", &text).await;
+    let vars = vec![
+        ("name".to_string(), user.name.clone()),
+        ("link".to_string(), link.clone()),
+    ];
+    let sent = crate::handlers::email_templates::send_template(
+        env,
+        &user.email,
+        "verify_email",
+        &vars,
+        "Verify your email",
+        &text,
+    )
+    .await;
     let dev = crate::util::var(env, "AUTH_DEV_TOKENS")
         .map(|v| v == "true")
         .unwrap_or(false);
@@ -786,8 +806,19 @@ pub async fn forgot_password(env: &Env, req: &HttpReq) -> Result<ApiResponse, Ap
             "Hello {},\n\nReset your password: {link}\n\nThe link expires in 1 hour.",
             user.name
         );
-        let sent =
-            crate::handlers::push::send_email(env, &email, "Reset your password", &text).await;
+        let vars = vec![
+            ("name".to_string(), user.name.clone()),
+            ("link".to_string(), link.clone()),
+        ];
+        let sent = crate::handlers::email_templates::send_template(
+            env,
+            &email,
+            "password_reset",
+            &vars,
+            "Reset your password",
+            &text,
+        )
+        .await;
         if dev && !sent {
             token_out = Some(token);
         }
@@ -881,8 +912,19 @@ pub async fn magic_link_request(env: &Env, req: &HttpReq) -> Result<ApiResponse,
             "Hello {},\n\nSign in to It's a Plan: {link}\n\nThe link expires in 15 minutes and works once.",
             user.name
         );
-        let sent =
-            crate::handlers::push::send_email(env, &email, "Sign in to It's a Plan", &text).await;
+        let vars = vec![
+            ("name".to_string(), user.name.clone()),
+            ("link".to_string(), link.clone()),
+        ];
+        let sent = crate::handlers::email_templates::send_template(
+            env,
+            &email,
+            "magic_link",
+            &vars,
+            "Sign in to It's a Plan",
+            &text,
+        )
+        .await;
         if dev && !sent {
             token_out = Some(token);
         }

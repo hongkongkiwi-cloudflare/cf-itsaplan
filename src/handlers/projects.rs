@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use worker::Env;
 
 use crate::access::{
@@ -2022,11 +2022,20 @@ pub async fn delete_initiative(
 
 // --- Webhooks --------------------------------------------------------------
 
+const WEBHOOK_EVENTS: &[&str] = &[
+    "*",
+    "issue.created",
+    "issue.updated",
+    "issue.deleted",
+    "comment.created",
+];
+
 pub async fn list_webhooks(env: &Env, access: &ProjectAccess) -> Result<ApiResponse, ApiError> {
     access.require("webhooks", "read")?;
     #[derive(Deserialize)]
     struct Row {
         id: i64,
+        name: String,
         url: String,
         events: String,
         enabled: i64,
@@ -2034,7 +2043,7 @@ pub async fn list_webhooks(env: &Env, access: &ProjectAccess) -> Result<ApiRespo
     }
     let rows: Vec<Row> = all(
         env,
-        "SELECT id, url, events, enabled, created_at FROM webhook WHERE project_id = ? ORDER BY id",
+        "SELECT id, name, url, events, enabled, created_at FROM webhook WHERE project_id = ? ORDER BY id",
         &[access.project.id.into()],
     )
     .await?;
@@ -2043,6 +2052,7 @@ pub async fn list_webhooks(env: &Env, access: &ProjectAccess) -> Result<ApiRespo
             .map(|r| {
                 json!({
                     "id": r.id,
+                    "name": r.name,
                     "url": r.url,
                     "events": serde_json::from_str::<Vec<String>>(&r.events).unwrap_or_default(),
                     "enabled": r.enabled != 0,
@@ -2056,9 +2066,26 @@ pub async fn list_webhooks(env: &Env, access: &ProjectAccess) -> Result<ApiRespo
 #[derive(Debug, Deserialize)]
 struct CreateWebhookBody {
     #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
     url: String,
     #[serde(default)]
     events: Option<Vec<String>>,
+}
+
+fn valid_webhook_events(events: &[String]) -> Result<Vec<String>, ApiError> {
+    let mut out = Vec::new();
+    for event in events {
+        if !WEBHOOK_EVENTS.contains(&event.as_str()) {
+            return Err(ApiError::bad_request(format!(
+                "Unknown webhook event: {event}"
+            )));
+        }
+        if !out.contains(event) {
+            out.push(event.clone());
+        }
+    }
+    Ok(out)
 }
 
 pub async fn create_webhook(
@@ -2080,13 +2107,22 @@ pub async fn create_webhook(
             "comment.created".into(),
         ]
     });
+    let events = valid_webhook_events(&events)?;
     let events_text = serde_json::to_string(&events).unwrap_or_else(|_| "[]".into());
     let secret = crate::util::new_token(24)?;
+    let name = body
+        .name
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(120)
+        .collect::<String>();
     let id = insert(
         env,
-        "INSERT INTO webhook (project_id, url, secret, events) VALUES (?, ?, ?, ?)",
+        "INSERT INTO webhook (project_id, name, url, secret, events) VALUES (?, ?, ?, ?, ?)",
         &[
             access.project.id.into(),
+            name.clone().into(),
             url.clone().into(),
             secret.clone().into(),
             events_text.into(),
@@ -2095,10 +2131,185 @@ pub async fn create_webhook(
     .await?;
     Ok(ApiResponse::created(json!({
         "id": id,
+        "name": name,
         "url": url,
         "secret": secret,
         "events": events,
         "enabled": true,
+    })))
+}
+
+async fn webhook_access(
+    env: &Env,
+    user: &AuthUser,
+    webhook_id: i64,
+) -> Result<(i64, ProjectAccess), ApiError> {
+    #[derive(Deserialize)]
+    struct Row {
+        project_id: i64,
+    }
+    let current: Option<Row> = first(
+        env,
+        "SELECT project_id FROM webhook WHERE id = ?",
+        &[webhook_id.into()],
+    )
+    .await?;
+    let current = current.ok_or_else(|| ApiError::not_found("Webhook"))?;
+    let access = project_access_by_id(env, user, current.project_id).await?;
+    Ok((current.project_id, access))
+}
+
+pub async fn update_webhook(
+    env: &Env,
+    user: &AuthUser,
+    webhook_id: i64,
+    req: &HttpReq,
+) -> Result<ApiResponse, ApiError> {
+    let (_, access) = webhook_access(env, user, webhook_id).await?;
+    access.require("webhooks", "edit")?;
+    access.ensure_writable()?;
+    let body = parse_json::<Value>(&req.body)?;
+    #[derive(Deserialize)]
+    struct Row {
+        name: String,
+        url: String,
+        events: String,
+        enabled: i64,
+    }
+    let current: Row = first(
+        env,
+        "SELECT name, url, events, enabled FROM webhook WHERE id = ?",
+        &[webhook_id.into()],
+    )
+    .await?
+    .ok_or_else(|| ApiError::not_found("Webhook"))?;
+    let name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|v| v.trim().chars().take(120).collect::<String>())
+        .unwrap_or(current.name);
+    let url = body
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .unwrap_or(current.url);
+    if !(url.starts_with("https://") || url.starts_with("http://localhost")) {
+        return Err(ApiError::bad_request("\"url\" must start with https://"));
+    }
+    let events = match body.get("events").and_then(|v| v.as_array()) {
+        Some(items) => {
+            let list: Vec<String> = items
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+            valid_webhook_events(&list)?
+        }
+        None => serde_json::from_str::<Vec<String>>(&current.events).unwrap_or_default(),
+    };
+    let enabled = body
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .map(i64::from)
+        .unwrap_or(current.enabled);
+    run(
+        env,
+        "UPDATE webhook SET name = ?, url = ?, events = ?, enabled = ? WHERE id = ?",
+        &[
+            name.into(),
+            url.into(),
+            serde_json::to_string(&events)
+                .unwrap_or_else(|_| "[]".into())
+                .into(),
+            enabled.into(),
+            webhook_id.into(),
+        ],
+    )
+    .await?;
+    Ok(ApiResponse::ok(
+        json!({ "id": webhook_id, "events": events, "enabled": enabled != 0 }),
+    ))
+}
+
+pub async fn list_webhook_deliveries(
+    env: &Env,
+    user: &AuthUser,
+    webhook_id: i64,
+) -> Result<ApiResponse, ApiError> {
+    let (_, access) = webhook_access(env, user, webhook_id).await?;
+    access.require("webhooks", "read")?;
+    #[derive(Deserialize)]
+    struct Row {
+        id: i64,
+        event: String,
+        status: String,
+        response_code: Option<i64>,
+        error: Option<String>,
+        attempts: i64,
+        created_at: String,
+    }
+    let rows: Vec<Row> = all(
+        env,
+        "SELECT id, event, status, response_code, error, attempts, created_at FROM webhook_delivery WHERE webhook_id = ? ORDER BY id DESC LIMIT 50",
+        &[webhook_id.into()],
+    )
+    .await?;
+    Ok(ApiResponse::ok(
+        rows.into_iter()
+            .map(|r| {
+                json!({
+                    "id": r.id,
+                    "event": r.event,
+                    "status": r.status,
+                    "responseCode": r.response_code,
+                    "error": r.error,
+                    "attempts": r.attempts,
+                    "createdAt": r.created_at,
+                })
+            })
+            .collect::<Vec<_>>(),
+    ))
+}
+
+pub async fn test_webhook(
+    env: &Env,
+    user: &AuthUser,
+    webhook_id: i64,
+) -> Result<ApiResponse, ApiError> {
+    let (project_id, access) = webhook_access(env, user, webhook_id).await?;
+    access.require("webhooks", "edit")?;
+    access.ensure_writable()?;
+    let body = json!({
+        "event": "webhook.test",
+        "data": { "message": "This is a test event from It's a Plan." },
+        "createdAt": worker::Date::now().to_string(),
+    })
+    .to_string();
+    let id = insert(
+        env,
+        "INSERT INTO webhook_delivery (webhook_id, event, status, payload, attempts) VALUES (?, 'webhook.test', 'pending', ?, 0)",
+        &[webhook_id.into(), body.into()],
+    )
+    .await?;
+    crate::handlers::platform::attempt_delivery(env, id).await;
+    #[derive(Deserialize)]
+    struct Row {
+        status: String,
+        response_code: Option<i64>,
+        error: Option<String>,
+    }
+    let row: Option<Row> = first(
+        env,
+        "SELECT status, response_code, error FROM webhook_delivery WHERE id = ? AND webhook_id = ?",
+        &[id.into(), webhook_id.into()],
+    )
+    .await?;
+    let row = row.ok_or_else(|| ApiError::internal("delivery missing"))?;
+    let _ = project_id;
+    Ok(ApiResponse::ok(json!({
+        "deliveryId": id,
+        "status": row.status,
+        "responseCode": row.response_code,
+        "error": row.error,
     })))
 }
 

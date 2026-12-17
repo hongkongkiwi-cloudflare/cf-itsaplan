@@ -1646,8 +1646,74 @@ pub async fn delete_integration(
     Ok(ApiResponse::no_content())
 }
 
+pub async fn test_integration(
+    env: &Env,
+    user: &AuthUser,
+    team_id: i64,
+    id: i64,
+) -> Result<ApiResponse, ApiError> {
+    require_integration_manager(env, user, team_id).await?;
+    #[derive(Deserialize)]
+    struct Row {
+        provider: String,
+        name: String,
+        config: String,
+    }
+    let row: Option<Row> = first(
+        env,
+        "SELECT provider, name, config FROM integration WHERE id = ? AND team_id = ?",
+        &[id.into(), team_id.into()],
+    )
+    .await?;
+    let row = row.ok_or_else(|| ApiError::not_found("Integration"))?;
+    let config: Value = serde_json::from_str(&row.config).unwrap_or_else(|_| json!({}));
+    let text = format!("Test message from It's a Plan ({})", row.name);
+    let sent =
+        crate::handlers::notify::send_integration_message(&row.provider, &config, &text).await;
+    if sent {
+        Ok(ApiResponse::ok(json!({ "sent": true })))
+    } else {
+        Err(ApiError::bad_request(
+            "The integration is missing a webhook URL or token",
+        ))
+    }
+}
+
 pub fn integrations_catalog() -> Value {
     json!([
+        {
+            "provider": "slack", "name": "Slack", "kind": "notify",
+            "description": "Post issue updates to a Slack channel with an incoming webhook.",
+            "fields": [{ "key": "webhookUrl", "label": "Incoming webhook URL", "placeholder": "https://hooks.slack.com/services/...", "required": true, "secret": true }],
+            "help": "Create an incoming webhook in Slack (Apps > Incoming Webhooks), pick a channel, then paste the URL here."
+        },
+        {
+            "provider": "discord", "name": "Discord", "kind": "notify",
+            "description": "Post issue updates to a Discord channel with a webhook.",
+            "fields": [{ "key": "webhookUrl", "label": "Webhook URL", "placeholder": "https://discord.com/api/webhooks/...", "required": true, "secret": true }],
+            "help": "In Discord open Server Settings > Integrations > Webhooks, create a webhook, then copy its URL."
+        },
+        {
+            "provider": "mattermost", "name": "Mattermost", "kind": "notify",
+            "description": "Post issue updates to a Mattermost channel with an incoming webhook.",
+            "fields": [{ "key": "webhookUrl", "label": "Incoming webhook URL", "placeholder": "https://mattermost.example.com/hooks/...", "required": true, "secret": true }],
+            "help": "In Mattermost open Integrations > Incoming Webhooks, add one for a channel, then paste the URL here."
+        },
+        {
+            "provider": "telegram", "name": "Telegram", "kind": "notify",
+            "description": "Send issue updates to a Telegram chat through a bot.",
+            "fields": [
+                { "key": "botToken", "label": "Bot token", "placeholder": "123456:ABC...", "required": true, "secret": true },
+                { "key": "chatId", "label": "Chat ID", "placeholder": "-1001234567890", "required": true }
+            ],
+            "help": "Create a bot with @BotFather, then add the bot to the chat and get the chat ID."
+        },
+        {
+            "provider": "webhook", "name": "Generic webhook", "kind": "notify",
+            "description": "Send a JSON body with a text field to any HTTPS URL.",
+            "fields": [{ "key": "webhookUrl", "label": "Endpoint URL", "placeholder": "https://example.com/hook", "required": true, "secret": true }],
+            "help": "The endpoint receives POST JSON: {\"text\": \"...\"}."
+        },
         { "provider": "openai", "name": "OpenAI", "kind": "llm" },
         { "provider": "anthropic", "name": "Anthropic", "kind": "llm" },
         { "provider": "google", "name": "Google Gemini", "kind": "llm" },

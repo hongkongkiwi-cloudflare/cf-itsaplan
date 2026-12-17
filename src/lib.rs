@@ -17,8 +17,8 @@ use worker::{
 use crate::access::{accessible_projects, resolve_project_key};
 use crate::error::ApiError;
 use crate::handlers::{
-    account, background, docs, extras, fields, git, god, issues, oauth, openapi, passkey, platform,
-    projects, runtime, sync, tenants, workspaces,
+    account, background, docs, email_templates, extras, fields, git, god, issues, oauth, openapi,
+    passkey, platform, projects, runtime, sync, tenants, workspaces,
 };
 use crate::util::{clear_tenant_route, first, parse_id, set_tenant_route, var, ApiResponse};
 
@@ -203,6 +203,22 @@ async fn dispatch(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
             let user = auth::require_auth(env, req).await?;
             return tenants::usage(env, &user, id).await;
         }
+        ("GET", ["admin", "email-templates"]) => {
+            let user = auth::require_auth(env, req).await?;
+            return email_templates::list_templates(env, &user).await;
+        }
+        ("POST", ["admin", "email-templates"]) => {
+            let user = auth::require_auth(env, req).await?;
+            return email_templates::create_template(env, &user, req).await;
+        }
+        ("PUT", ["admin", "email-templates", key]) => {
+            let user = auth::require_auth(env, req).await?;
+            return email_templates::update_template(env, &user, key, req).await;
+        }
+        ("DELETE", ["admin", "email-templates", key]) => {
+            let user = auth::require_auth(env, req).await?;
+            return email_templates::delete_template(env, &user, key).await;
+        }
         ("POST", ["mcp"]) => return runtime::handle_mcp(env, req).await,
         ("POST", ["jobs", "run"]) => {
             let user = auth::require_auth(env, req).await?;
@@ -268,6 +284,12 @@ async fn dispatch(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
             let team_id = parse_id(id, "team")?;
             let integration_id = parse_id(item_id, "integration")?;
             return runtime::delete_integration(env, &user, team_id, integration_id).await;
+        }
+        ("POST", ["teams", id, "integrations", item_id, "test"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let team_id = parse_id(id, "team")?;
+            let integration_id = parse_id(item_id, "integration")?;
+            return runtime::test_integration(env, &user, team_id, integration_id).await;
         }
         ("GET", ["health"]) | ("GET", ["api"]) => {
             return Ok(ApiResponse::ok(json!({
@@ -774,6 +796,22 @@ async fn dispatch(env: &Env, req: &HttpReq) -> Result<ApiResponse, ApiError> {
             let user = auth::require_auth(env, req).await?;
             let item_id = parse_id(id, "webhook")?;
             return projects::delete_webhook(env, &user, item_id).await;
+        }
+        ("PATCH", ["webhooks", id]) => {
+            let user = auth::require_auth(env, req).await?;
+            let item_id = parse_id(id, "webhook")?;
+            return projects::update_webhook(env, &user, item_id, req).await;
+        }
+        ("POST", ["webhooks", id, "test"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let item_id = parse_id(id, "webhook")?;
+            return projects::test_webhook(env, &user, item_id).await;
+        }
+        ("GET", ["projects", project_key, "webhooks", item_id, "deliveries"]) => {
+            let user = auth::require_auth(env, req).await?;
+            let _access = resolve_project_key(env, &user, project_key).await?;
+            let webhook_id = parse_id(item_id, "webhook")?;
+            return projects::list_webhook_deliveries(env, &user, webhook_id).await;
         }
         ("POST", ["projects", project_key, "invites"]) => {
             let user = auth::require_auth(env, req).await?;

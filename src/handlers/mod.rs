@@ -1,6 +1,7 @@
 pub mod account;
 pub mod background;
 pub mod docs;
+pub mod email_templates;
 pub mod extras;
 pub mod fields;
 pub mod git;

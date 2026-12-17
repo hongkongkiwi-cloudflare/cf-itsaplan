@@ -2434,7 +2434,7 @@ pub async fn analytics_stats(env: &Env, access: &ProjectAccess) -> Result<ApiRes
     let pid = access.project.id;
     let c: Option<Counts> = first(
         env,
-        "SELECT COUNT(*) AS total, SUM(CASE WHEN i.archived_at IS NULL AND c.state_type NOT IN ('completed','canceled') THEN 1 ELSE 0 END) AS open, SUM(CASE WHEN i.archived_at IS NULL AND c.state_type = 'completed' THEN 1 ELSE 0 END) AS completed, SUM(CASE WHEN i.archived_at IS NULL AND c.state_type = 'canceled' THEN 1 ELSE 0 END) AS canceled, SUM(CASE WHEN i.archived_at IS NOT NULL THEN 1 ELSE 0 END) AS archived FROM issue i JOIN \"column\" c ON c.id = i.column_id WHERE i.project_id = ?",
+        "SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN i.archived_at IS NULL AND c.state_type NOT IN ('completed','canceled') THEN 1 ELSE 0 END), 0) AS open, COALESCE(SUM(CASE WHEN i.archived_at IS NULL AND c.state_type = 'completed' THEN 1 ELSE 0 END), 0) AS completed, COALESCE(SUM(CASE WHEN i.archived_at IS NULL AND c.state_type = 'canceled' THEN 1 ELSE 0 END), 0) AS canceled, COALESCE(SUM(CASE WHEN i.archived_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS archived FROM issue i JOIN \"column\" c ON c.id = i.column_id WHERE i.project_id = ?",
         &[pid.into()],
     ).await?;
     let c = c.unwrap_or(Counts {

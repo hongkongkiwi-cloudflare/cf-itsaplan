@@ -204,11 +204,12 @@ pub async fn deliver_user(env: &Env, user_id: &str, title: &str, body: &str) {
     {
         #[derive(Deserialize)]
         struct Row {
+            name: String,
             email: String,
         }
         let row: Option<Row> = first(
             env,
-            "SELECT email FROM \"user\" WHERE id = ?",
+            "SELECT name, email FROM \"user\" WHERE id = ?",
             &[user_id.into()],
         )
         .await
@@ -220,7 +221,20 @@ pub async fn deliver_user(env: &Env, user_id: &str, title: &str, body: &str) {
             } else {
                 format!("{title}\n\n{body}")
             };
-            crate::handlers::push::send_email(env, &row.email, title, &text).await;
+            let vars = vec![
+                ("name".to_string(), row.name.clone()),
+                ("title".to_string(), title.to_string()),
+                ("body".to_string(), body.to_string()),
+            ];
+            crate::handlers::email_templates::send_template(
+                env,
+                &row.email,
+                "notification",
+                &vars,
+                title,
+                &text,
+            )
+            .await;
         }
     }
 }
@@ -248,6 +262,39 @@ async fn post_json(url: &str, payload: Value) {
     if let Ok(request) = Request::new_with_init(url, &init) {
         let _ = Fetch::Request(request).send().await;
     }
+}
+
+pub async fn send_integration_message(provider: &str, config: &Value, text: &str) -> bool {
+    let provider = provider.to_lowercase();
+    if provider.contains("slack")
+        || provider.contains("discord")
+        || provider.contains("mattermost")
+        || provider.contains("webhook")
+    {
+        if let Some(url) = config_str(config, &["webhookUrl", "webhook_url", "url"]) {
+            if provider.contains("discord") {
+                post_json(&url, json!({ "content": text })).await;
+            } else {
+                post_json(&url, json!({ "text": text })).await;
+            }
+            return true;
+        }
+        return false;
+    }
+    if provider.contains("telegram") {
+        let token = config_str(config, &["botToken", "bot_token", "token"]);
+        let chat = config_str(config, &["chatId", "chat_id"]);
+        if let (Some(token), Some(chat)) = (token, chat) {
+            let url = format!("https://api.telegram.org/bot{token}/sendMessage");
+            post_json(
+                &url,
+                json!({ "chat_id": chat, "text": text, "disable_web_page_preview": true }),
+            )
+            .await;
+            return true;
+        }
+    }
+    false
 }
 
 async fn deliver_integrations(env: &Env, project_id: i64, title: &str, body: &str) {
@@ -283,30 +330,7 @@ async fn deliver_integrations(env: &Env, project_id: i64, title: &str, body: &st
     };
     for row in rows {
         let config: Value = serde_json::from_str(&row.config).unwrap_or_else(|_| json!({}));
-        let provider = row.provider.to_lowercase();
-        if provider.contains("slack")
-            || provider.contains("discord")
-            || provider.contains("webhook")
-        {
-            if let Some(url) = config_str(&config, &["webhookUrl", "webhook_url", "url"]) {
-                if provider.contains("discord") {
-                    post_json(&url, json!({ "content": text })).await;
-                } else {
-                    post_json(&url, json!({ "text": text })).await;
-                }
-            }
-        } else if provider.contains("telegram") {
-            let token = config_str(&config, &["botToken", "bot_token", "token"]);
-            let chat = config_str(&config, &["chatId", "chat_id"]);
-            if let (Some(token), Some(chat)) = (token, chat) {
-                let url = format!("https://api.telegram.org/bot{token}/sendMessage");
-                post_json(
-                    &url,
-                    json!({ "chat_id": chat, "text": text, "disable_web_page_preview": true }),
-                )
-                .await;
-            }
-        }
+        send_integration_message(&row.provider, &config, &text).await;
     }
 }
 

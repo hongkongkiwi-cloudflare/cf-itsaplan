@@ -192,9 +192,14 @@ the same jobs on demand for the instance owner. Each run does:
 - Agent chat streaming: `GET /projects/:projectKey/ai-agents/:id/chat/:messageId/stream`
   (SSE) and `POST .../cancel`; model tokens and tool trace events stream while the
   background job runs
-- Team integrations: `/teams/:id/integrations*`
+- Team integrations: `/teams/:id/integrations*` (Slack, Discord, Mattermost,
+  Telegram and generic webhooks; `POST .../test` sends a test message)
+- Project webhooks: `/projects/:projectKey/webhooks*` (`PATCH /webhooks/:id`
+  edits or pauses one, `POST /webhooks/:id/test` sends a test event,
+  `GET /projects/:projectKey/webhooks/:id/deliveries` lists delivery history)
 - MCP: `POST /mcp` (JSON-RPC, 39 tools)
-- Admin: `/admin/tenants*`
+- Admin: `/admin/tenants*`, `/admin/email-templates*`
+- Public pages: `/s/:token` (shared issue) and `/invite/:token` (invite landing)
 - Instance owner: `/god/users`, `/god/users/:id` (role, deactivation,
   deletion, email verification), `/god/stats`, `/god/roles`
 - API docs: `GET /openapi.json` (OpenAPI 3.1) and `GET /api/docs` (HTML)
@@ -227,21 +232,24 @@ secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
 - Git integrations cover GitHub and GitLab; other providers need their own
   client.
 - The embedded UI covers sign-in (password, magic link, OIDC/Google, passkey,
-  password reset), projects, board, issue drawer, cycles, initiatives,
-  dashboards, documents (collaboration, assets, access, lock), note boards,
-  agent schedules, project members, MCP info, analytics, AI chat with streamed
-  trace, workspaces, teams (including notification settings), git connections,
-  account security (API keys, passkeys, push, notification preferences,
-  connected applications), owner tenants and owner user management. It is a
-  compact single-page UI, not the full Next.js screen set: public share pages,
-  invite landing pages, inbox layout, per-section settings pages, Discord/Slack
-  connect flows and the dashboard widget editor are not built.
+  password reset), projects, board with issue sharing links, cycles,
+  initiatives, dashboards with a widget editor, documents (collaboration,
+  assets, access, lock), note boards, agent schedules, project members, MCP
+  info, analytics, inbox, AI chat with streamed trace, workspaces, teams
+  (including notification settings), git connections, account security (API
+  keys, passkeys, push, notification preferences, connected applications),
+  owner tenants, owner users and email template administration. It includes
+  public share pages (`/s/:token`), invite landing pages (`/invite/:token`),
+  per-section project settings (general, states, labels, issue types, custom
+  fields, issue templates, integrations, webhooks, auto-archive, members and
+  invites, git repositories, import/export) and light/dark themes.
+- Slack, Discord and Mattermost integrations use incoming webhook URLs; OAuth
+  app installation flows are not included.
 - The old `apps/bot` and `apps/worker` processes have no separate port: cron
   triggers in this Worker run the background jobs, and agent runners talk to
   `/agent-chats/*` and `/projects/:projectKey/ai-agents/*`. The old packages are
   merged into the single crate (`auth`, `crypto`, `db`, `net`, `storage` as
-  modules); email template administration and the dashboard widget editor are
-  not ported.
+  modules).
 - Shared-database tenants see the same data. Give every additional tenant its
   own database (`binding` or `remote`).
 

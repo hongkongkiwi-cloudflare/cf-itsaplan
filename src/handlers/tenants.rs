@@ -58,6 +58,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0011_account.sql",
         include_str!("../../migrations/0011_account.sql"),
     ),
+    (
+        "0012_webhooks_templates.sql",
+        include_str!("../../migrations/0012_webhooks_templates.sql"),
+    ),
 ];
 
 const TENANT_SELECT: &str = "SELECT id, name, mode, binding_name, database_id, storage_used_bytes, storage_limit_bytes, storage_status, storage_checked_at, created_at, updated_at FROM tenant";

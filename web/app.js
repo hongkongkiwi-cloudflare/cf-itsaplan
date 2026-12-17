@@ -13,9 +13,39 @@ const state = {
   manageWorkspaceId: null,
   manageTeamId: null,
   docCollabTimer: null,
+  settingsSection: 'general',
+  dashboardId: null,
+  inboxFilter: 'all',
+  inboxSelected: null,
+  pendingPath: null,
 };
 
 const $ = (id) => document.getElementById(id);
+
+// --- Theme -----------------------------------------------------------------
+
+function currentTheme() {
+  return localStorage.getItem('itsaplan-theme') || 'system';
+}
+
+function applyTheme(theme) {
+  const dark =
+    theme === 'dark' ||
+    (theme === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  document.documentElement.classList.toggle('dark', dark);
+}
+
+function setTheme(theme) {
+  localStorage.setItem('itsaplan-theme', theme);
+  applyTheme(theme);
+}
+
+applyTheme(currentTheme());
+if (window.matchMedia) {
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+    if (currentTheme() === 'system') applyTheme('system');
+  });
+}
 
 function esc(value) {
   return String(value ?? '')
@@ -343,14 +373,14 @@ async function loadTab(tab) {
     if (tab === 'documents') await renderDocuments();
     else if (tab === 'cycles') await renderCycles();
     else if (tab === 'initiatives') await renderInitiatives();
-    else if (tab === 'dashboards') await renderDashboards();
+    else if (tab === 'dashboards') await renderDashboardEditor();
     else if (tab === 'schedules') await renderSchedules();
     else if (tab === 'members') await renderMembers();
     else if (tab === 'mcp') await renderMcp();
     else if (tab === 'notes') await renderNotes();
     else if (tab === 'analytics') await renderAnalytics();
-    else if (tab === 'notifications') await renderNotifications();
-    else if (tab === 'settings') await renderSettings();
+    else if (tab === 'notifications') await renderInbox();
+    else if (tab === 'settings') await renderProjectSettings();
   } catch (error) {
     $('panel').innerHTML = `<p class="error">${esc(error.message)}</p>`;
   }
@@ -874,24 +904,141 @@ async function renderAnalytics() {
     </div>`;
 }
 
-async function renderNotifications() {
-  const list = (await api('/notifications')) || [];
+async function renderInbox() {
+  const all = (await api('/notifications?limit=100')) || [];
+  const filters = [
+    ['all', 'All'],
+    ['unread', 'Unread'],
+    ['assigned', 'Assigned'],
+    ['mentioned', 'Mentions'],
+    ['commented', 'Comments'],
+    ['state_changed', 'State changes'],
+  ];
+  const matches = (n) => {
+    if (state.inboxFilter === 'all') return true;
+    if (state.inboxFilter === 'unread') return !n.read;
+    return n.kind === state.inboxFilter;
+  };
+  const list = all.filter(matches);
+  if (state.inboxSelected && !list.some((n) => n.id === state.inboxSelected)) {
+    state.inboxSelected = list.length ? list[0].id : null;
+  }
+  if (!state.inboxSelected && list.length) state.inboxSelected = list[0].id;
+  const selected = list.find((n) => n.id === state.inboxSelected) || null;
   $('panel').innerHTML = `
-    <div class="stack">
-      <div class="row">
-        <h3>Notifications</h3>
-        <button id="notif-read-all" type="button">Mark all read</button>
+    <div class="page">
+      <div class="page-head">
+        <div>
+          <h3>Inbox</h3>
+          <p class="muted">${all.filter((n) => !n.read).length} unread of ${all.length} notifications.</p>
+        </div>
+        <div class="row auto">
+          <button id="notif-read-all" type="button">Mark all read</button>
+          <button id="notif-clear-all" type="button" class="danger">Clear all</button>
+        </div>
       </div>
-      <div class="stack compact">
-        ${list.length ? list.map((n) => `<div class="comment ${n.read ? '' : 'unread'}"><div class="comment-meta">${esc(n.kind)} · ${esc(formatDate(n.createdAt))}</div><strong>${esc(n.title)}</strong><p>${esc(n.body || '')}</p></div>`).join('') : '<p class="muted">No notifications.</p>'}
+      <div class="filter-row">
+        ${filters.map(([key, label]) => `<button type="button" class="filter-chip ${state.inboxFilter === key ? 'active' : ''}" data-inbox-filter="${key}">${esc(label)}</button>`).join('')}
+      </div>
+      <div class="inbox">
+        <div class="inbox-list">
+          ${list.length
+            ? list
+                .map(
+                  (n) => `<button type="button" class="inbox-item ${n.read ? '' : 'unread'} ${n.id === state.inboxSelected ? 'active' : ''}" data-inbox-item="${n.id}">
+                    <span class="inbox-title">${esc(n.title)}</span>
+                    <span class="inbox-meta">${esc(String(n.kind || '').replace('_', ' '))} · ${esc(formatDate(n.createdAt))}</span>
+                  </button>`,
+                )
+                .join('')
+            : '<div class="empty-state">Nothing here.</div>'}
+        </div>
+        <div class="inbox-detail">
+          ${selected
+            ? `<div class="stack">
+                <div class="row spread">
+                  <span class="tag">${esc(String(selected.kind || '').replace('_', ' '))}</span>
+                  <span class="muted" style="font-size:12px">${esc(formatDate(selected.createdAt))}</span>
+                </div>
+                <h4 style="font-size:16px">${esc(selected.title)}</h4>
+                <p class="muted" style="white-space:pre-wrap;margin:0">${esc(selected.body || 'No extra details.')}</p>
+                <div class="row auto" style="flex-wrap:wrap">
+                  ${selected.read ? '' : `<button type="button" class="primary" data-inbox-read="${selected.id}">Mark read</button>`}
+                  <button type="button" data-inbox-snooze="${selected.id}" data-hours="1">Snooze 1h</button>
+                  <button type="button" data-inbox-snooze="${selected.id}" data-hours="24">Snooze 1d</button>
+                  ${selected.issueId ? `<button type="button" data-inbox-open="${selected.issueId}">Open issue</button>` : ''}
+                  <button type="button" class="danger" data-inbox-delete="${selected.id}">Delete</button>
+                </div>
+              </div>`
+            : '<div class="empty-state">Select a notification to read it.</div>'}
+        </div>
       </div>
     </div>`;
+  $('panel').querySelectorAll('button[data-inbox-filter]').forEach((b) =>
+    b.addEventListener('click', () => {
+      state.inboxFilter = b.dataset.inboxFilter;
+      state.inboxSelected = null;
+      renderInbox().catch((error) => toast(error.message));
+    }),
+  );
+  $('panel').querySelectorAll('button[data-inbox-item]').forEach((b) =>
+    b.addEventListener('click', async () => {
+      const id = Number(b.dataset.inboxItem);
+      state.inboxSelected = id;
+      const item = all.find((n) => n.id === id);
+      try {
+        if (item && !item.read) await api(`/notifications/${id}/read`, { method: 'POST', json: {} });
+      } catch (error) {
+        toast(error.message);
+      }
+      renderInbox().catch((error) => toast(error.message));
+    }),
+  );
+  const refresh = () => renderInbox().catch((error) => toast(error.message));
   $('notif-read-all').addEventListener('click', async () => {
     try {
       await api('/notifications/read-all', { method: 'POST' });
-      await renderNotifications();
+      await refresh();
     } catch (error) { toast(error.message); }
   });
+  $('notif-clear-all').addEventListener('click', async () => {
+    if (!window.confirm('Delete all notifications?')) return;
+    try {
+      await api('/notifications', { method: 'DELETE' });
+      state.inboxSelected = null;
+      await refresh();
+    } catch (error) { toast(error.message); }
+  });
+  $('panel').querySelectorAll('button[data-inbox-read]').forEach((b) => b.addEventListener('click', async () => {
+    try {
+      await api(`/notifications/${b.dataset.inboxRead}/read`, { method: 'POST', json: {} });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }));
+  $('panel').querySelectorAll('button[data-inbox-snooze]').forEach((b) => b.addEventListener('click', async () => {
+    const until = new Date(Date.now() + Number(b.dataset.hours) * 3600 * 1000).toISOString();
+    try {
+      await api(`/notifications/${b.dataset.inboxSnooze}/snooze`, { method: 'POST', json: { until } });
+      toast('Notification snoozed');
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }));
+  $('panel').querySelectorAll('button[data-inbox-delete]').forEach((b) => b.addEventListener('click', async () => {
+    try {
+      await api(`/notifications/${b.dataset.inboxDelete}`, { method: 'DELETE' });
+      state.inboxSelected = null;
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }));
+  $('panel').querySelectorAll('button[data-inbox-open]').forEach((b) => b.addEventListener('click', async () => {
+    try {
+      const issue = await api(`/issues/${b.dataset.inboxOpen}`);
+      const project = state.projects.find((p) => p.id === issue.projectId);
+      if (project) await openProject(project.pathKey);
+      await openIssue(Number(b.dataset.inboxOpen));
+      await renderInbox();
+    } catch (error) { toast(error.message); }
+  }));
 }
 
 // --- Settings --------------------------------------------------------------
@@ -1111,6 +1258,7 @@ function renderDrawer() {
       </div>
       <div class="row">
         <button id="issue-save" class="primary" type="button">Save changes</button>
+        <button id="issue-share" type="button">Share link</button>
         <button id="issue-archive" type="button">Archive</button>
         <button id="issue-delete" class="danger" type="button">Delete</button>
       </div>
@@ -1130,6 +1278,12 @@ function renderDrawer() {
   $('issue-archive').addEventListener('click', archiveIssue);
   $('issue-delete').addEventListener('click', deleteIssue);
   $('comment-submit').addEventListener('click', addComment);
+  $('issue-share').addEventListener('click', async () => {
+    try {
+      const share = await api(`/issues/${issue.id}/share`, { method: 'POST', json: {} });
+      window.prompt('Public link. Anyone with this link can read the issue.', window.location.origin + share.url);
+    } catch (error) { toast(error.message); }
+  });
 }
 
 function formatDate(value) {
@@ -1364,6 +1518,11 @@ const originalBoot = boot;
 boot = async function patchedBoot() {
   await originalBoot();
   if ($('owner-nav') && state.me) $('owner-nav').classList.toggle('hidden', state.me.role !== 'god');
+  if (state.pendingPath) {
+    const next = state.pendingPath;
+    state.pendingPath = null;
+    window.location.href = next;
+  }
 };
 
 async function renderManage(view) {
@@ -1523,7 +1682,7 @@ async function renderTeamsScreen() {
         </form>
         <h4>Notification settings</h4>
         <div class="row">
-          ${[['email', 'Email'], ['push', 'Web Push'], ['slack', 'Slack'], ['discord', 'Discord'], ['telegram', 'Telegram']].map(([channel, label]) => `<label class="row"><input type="checkbox" data-team-notify="${channel}" ${notifySettings[channel] && notifySettings[channel].enabled ? 'checked' : ''} /> <span>${label}</span></label>`).join('')}
+          ${[['email', 'Email'], ['push', 'Web Push'], ['slack', 'Slack'], ['discord', 'Discord'], ['mattermost', 'Mattermost'], ['telegram', 'Telegram']].map(([channel, label]) => `<label class="row"><input type="checkbox" data-team-notify="${channel}" ${notifySettings[channel] && notifySettings[channel].enabled ? 'checked' : ''} /> <span>${label}</span></label>`).join('')}
         </div>
       </div>` : ''}
     </div>`;
@@ -1818,13 +1977,15 @@ async function renderOwnerScreen() {
     $('panel').innerHTML = '<p class="error">Only the instance owner can manage tenants.</p>';
     return;
   }
-  const [data, stats, userData] = await Promise.all([
+  const [data, stats, userData, templates] = await Promise.all([
     api('/admin/tenants'),
     api('/god/stats').catch(() => ({})),
     api('/god/users?limit=100').catch(() => ({ users: [], total: 0 })),
+    api('/admin/email-templates').catch(() => []),
   ]);
   const tenants = data.tenants || [];
   const users = userData.users || [];
+  const emailTemplates = templates || [];
   $('panel').innerHTML = `
     <div class="stack">
       <h3>Instance owner</h3>
@@ -1849,6 +2010,23 @@ async function renderOwnerScreen() {
       </form>
       <div class="stack compact">
         ${tenants.map((t) => `<div class="asset-row"><span>${esc(t.id)} · ${esc(t.name)} · ${esc(t.mode)} ${t.databaseId ? `(${esc(t.databaseId)})` : ''}</span><span class="row"><button type="button" data-provision="${esc(t.id)}">Provision D1</button><button type="button" class="danger" data-del-tenant="${esc(t.id)}">Delete</button></span></div>`).join('') || '<p class="muted">No tenants yet.</p>'}
+      </div>
+      <h4>Email templates</h4>
+      <p class="muted">Templates control the subject and body of system email. Use placeholders like <code>{{name}}</code>, <code>{{link}}</code>, <code>{{title}}</code> and <code>{{body}}</code>. Disable a template to fall back to the built-in text.</p>
+      <div class="stack compact">
+        ${emailTemplates.map((t) => `
+          <form class="section email-template-form" data-template-key="${esc(t.key)}" style="padding:12px;gap:8px">
+            <div class="row spread">
+              <strong>${esc(t.name)} <span class="muted">· ${esc(t.key)}</span></strong>
+              <label class="inline"><input type="checkbox" name="enabled" ${t.enabled ? 'checked' : ''} /> <span>Enabled</span></label>
+            </div>
+            <div class="row">
+              <input name="name" value="${esc(t.name)}" placeholder="Name" />
+              <input name="subject" value="${esc(t.subject)}" placeholder="Subject" required />
+            </div>
+            <textarea name="body" rows="4" required>${esc(t.body)}</textarea>
+            <div class="row auto"><button type="submit" class="primary">Save template</button></div>
+          </form>`).join('') || '<p class="muted">No email templates.</p>'}
       </div>
     </div>`;
   $('tenant-create').addEventListener('submit', async (event) => {
@@ -1895,6 +2073,22 @@ async function renderOwnerScreen() {
     try {
       await api(`/god/users/${encodeURIComponent(b.dataset.godDelete)}`, { method: 'DELETE' });
       await renderOwnerScreen();
+    } catch (error) { toast(error.message); }
+  }));
+  $('panel').querySelectorAll('form[data-template-key]').forEach((form) => form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const data = new FormData(form);
+    try {
+      await api(`/admin/email-templates/${encodeURIComponent(form.dataset.templateKey)}`, {
+        method: 'PUT',
+        json: {
+          name: String(data.get('name') || ''),
+          subject: String(data.get('subject') || ''),
+          body: String(data.get('body') || ''),
+          enabled: form.querySelector('input[name="enabled"]').checked,
+        },
+      });
+      toast('Email template saved');
     } catch (error) { toast(error.message); }
   }));
 }
@@ -1992,9 +2186,1001 @@ async function renderChatScreen() {
   });
 }
 
+// --- Dashboard widget editor ------------------------------------------------
+
+function cssVar(name, fallback) {
+  const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  return value || fallback;
+}
+
+const WIDGET_TYPES = [
+  ['stats', 'Totals'],
+  ['pulse', 'Pulse chart'],
+  ['throughput', 'Throughput chart'],
+  ['burnup', 'Burnup chart'],
+  ['by_column', 'Issues by state'],
+  ['by_priority', 'Issues by priority'],
+  ['by_type', 'Issues by type'],
+  ['by_assignee', 'Issues by assignee'],
+  ['recent', 'Recent issues'],
+];
+
+function widgetChart(kind, data) {
+  const c1 = cssVar('--chart-1', '#6366f1');
+  const c2 = cssVar('--chart-2', '#10b981');
+  const c3 = cssVar('--chart-3', '#f59e0b');
+  if (kind === 'pulse') {
+    if (!data.pulse.length) return '<p class="muted">No data</p>';
+    return chartSvg([
+      { name: 'Created', color: c1, values: data.pulse.map((p) => p.created) },
+      { name: 'Completed', color: c2, values: data.pulse.map((p) => p.completed) },
+    ]);
+  }
+  if (kind === 'throughput') {
+    if (!data.throughput.length) return '<p class="muted">No data</p>';
+    return chartSvg([{ name: 'Completed', color: c2, values: data.throughput.map((p) => p.completed) }]);
+  }
+  if (kind === 'burnup') {
+    if (!data.burnup.length) return '<p class="muted">No data</p>';
+    return chartSvg([
+      { name: 'Created', color: c1, values: data.burnup.map((p) => p.created) },
+      { name: 'Completed', color: c3, values: data.burnup.map((p) => p.completed) },
+    ]);
+  }
+  return '';
+}
+
+function dashboardWidgetBody(widget, data) {
+  switch (widget.type) {
+    case 'stats':
+      return `<div class="stat-row">
+        ${[['Total', data.stats.total], ['Open', data.stats.open], ['Completed', data.stats.completed], ['Canceled', data.stats.canceled], ['Archived', data.stats.archived]]
+          .map(([label, value]) => `<div class="stat"><div class="stat-label">${label}</div><div class="stat-value">${Number(value || 0)}</div></div>`)
+          .join('')}
+      </div>`;
+    case 'by_column':
+      return barsHtml(data.breakdown.byColumn);
+    case 'by_priority':
+      return barsHtml(data.breakdown.byPriority);
+    case 'by_type':
+      return barsHtml(data.breakdown.byType);
+    case 'by_assignee':
+      return barsHtml(data.breakdown.byAssignee);
+    case 'recent':
+      return data.recent.length
+        ? `<div class="stack compact">${data.recent
+            .slice(0, 8)
+            .map((issue) => `<div class="asset-row"><span><span class="issue-id">${esc(issue.identifier)}</span> ${esc(issue.title)}</span><span class="pill ${esc(issue.priority || 'none')}">${esc(issue.priority || 'none')}</span></div>`)
+            .join('')}</div>`
+        : '<p class="muted">No issues yet.</p>';
+    default:
+      return widgetChart(widget.type, data);
+  }
+}
+
+async function renderDashboardEditor() {
+  const pathKey = encodeURIComponent(state.current.project.pathKey);
+  const dashboards = (await api(`/projects/${pathKey}/dashboards`)) || [];
+  if (!state.dashboardId || !dashboards.some((d) => d.id === state.dashboardId)) {
+    state.dashboardId = dashboards.length ? dashboards[0].id : null;
+  }
+  const selected = dashboards.find((d) => d.id === state.dashboardId) || null;
+  const editing = Boolean(state.dashboardEditing);
+  if (selected && editing && !state.dashboardDraft) {
+    state.dashboardDraft = (selected.widgets || []).map((w) => ({ ...w }));
+  }
+  const widgets = editing ? state.dashboardDraft || [] : selected ? selected.widgets || [] : [];
+
+  let data = null;
+  if (widgets.length) {
+    const [stats, breakdown, pulse, throughput, burnup, recent] = await Promise.all([
+      api(`/projects/${pathKey}/analytics/stats`).catch(() => ({ total: 0, open: 0, completed: 0, canceled: 0, archived: 0 })),
+      api(`/projects/${pathKey}/analytics/breakdown`).catch(() => ({})),
+      api(`/projects/${pathKey}/analytics/pulse?days=14`).catch(() => []),
+      api(`/projects/${pathKey}/analytics/throughput?days=14`).catch(() => []),
+      api(`/projects/${pathKey}/analytics/burnup?days=14`).catch(() => []),
+      api(`/projects/${pathKey}/issues/board`).catch(() => []),
+    ]);
+    data = { stats: stats || {}, breakdown: breakdown || {}, pulse: pulse || [], throughput: throughput || [], burnup: burnup || [], recent: recent || [] };
+  }
+
+  const widgetHtml = widgets.length
+    ? widgets
+        .map((widget, index) => `
+          <div class="widget ${widget.type === 'stats' || widget.type === 'recent' ? 'wide' : ''}">
+            <div class="widget-head">
+              <strong>${esc(widget.title || (WIDGET_TYPES.find(([t]) => t === widget.type) || ['', widget.type])[1])}</strong>
+              ${editing
+                ? `<span class="widget-actions">
+                    <button type="button" data-widget-up="${index}" ${index === 0 ? 'disabled' : ''}>↑</button>
+                    <button type="button" data-widget-down="${index}" ${index === widgets.length - 1 ? 'disabled' : ''}>↓</button>
+                    <button type="button" class="danger" data-widget-remove="${index}">Remove</button>
+                  </span>`
+                : ''}
+            </div>
+            ${!editing && data ? dashboardWidgetBody(widget, data) : `<p class="muted">${esc((WIDGET_TYPES.find(([t]) => t === widget.type) || ['', widget.type])[1])}</p>`}
+          </div>`)
+        .join('')
+    : '<div class="empty-state">No widgets yet. Add one to build this dashboard.</div>';
+
+  $('panel').innerHTML = `
+    <div class="page">
+      <div class="page-head">
+        <div>
+          <h3>Dashboards</h3>
+          <p class="muted">Build views from issue stats, charts and breakdowns for this project.</p>
+        </div>
+      </div>
+      <div class="dashboard-layout">
+        <div class="stack compact">
+          <div class="dashboard-list">
+            ${dashboards.length
+              ? dashboards.map((d) => `<button type="button" class="${d.id === state.dashboardId ? 'active' : ''}" data-dashboard="${d.id}">${esc(d.name)}</button>`).join('')
+              : '<p class="muted">No dashboards yet.</p>'}
+          </div>
+          <form id="dashboard-form" class="stack compact">
+            <input name="name" placeholder="New dashboard name" required maxlength="120" />
+            <button type="submit">Create dashboard</button>
+          </form>
+        </div>
+        <div class="stack">
+          ${selected
+            ? `<div class="page-head">
+                <div>
+                  <h4>${esc(selected.name)}</h4>
+                </div>
+                <div class="row auto">
+                  ${editing
+                    ? `<button type="button" class="primary" id="dashboard-save">Save widgets</button><button type="button" id="dashboard-cancel">Cancel</button>`
+                    : `<button type="button" id="dashboard-edit">Edit widgets</button><button type="button" class="danger" id="dashboard-delete">Delete dashboard</button>`}
+                </div>
+              </div>
+              ${editing
+                ? `<div class="widget-editor">
+                    <form id="widget-add" class="row">
+                      <select name="type">${WIDGET_TYPES.map(([key, label]) => `<option value="${key}">${esc(label)}</option>`).join('')}</select>
+                      <input name="title" placeholder="Widget title (optional)" maxlength="80" />
+                      <button type="submit">Add widget</button>
+                    </form>
+                  </div>`
+                : ''}
+              <div class="widget-grid">${widgetHtml}</div>`
+            : '<div class="empty-state">Create a dashboard to start.</div>'}
+        </div>
+      </div>
+    </div>`;
+
+  const refresh = () => renderDashboardEditor().catch((error) => toast(error.message));
+  $('dashboard-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    try {
+      const created = await api(`/projects/${pathKey}/dashboards`, { method: 'POST', json: { name: String(form.get('name') || '') } });
+      state.dashboardId = created.id;
+      state.dashboardEditing = false;
+      state.dashboardDraft = null;
+      await refresh();
+    } catch (error) { toast(error.message); }
+  });
+  $('panel').querySelectorAll('button[data-dashboard]').forEach((b) => b.addEventListener('click', () => {
+    state.dashboardId = Number(b.dataset.dashboard);
+    state.dashboardEditing = false;
+    state.dashboardDraft = null;
+    refresh();
+  }));
+  if (!selected) return;
+  if (!editing) {
+    if ($('dashboard-edit')) $('dashboard-edit').addEventListener('click', () => {
+      state.dashboardEditing = true;
+      state.dashboardDraft = (selected.widgets || []).map((w) => ({ ...w }));
+      refresh();
+    });
+    if ($('dashboard-delete')) $('dashboard-delete').addEventListener('click', async () => {
+      if (!window.confirm('Delete this dashboard?')) return;
+      try {
+        await api(`/dashboards/${selected.id}`, { method: 'DELETE' });
+        state.dashboardId = null;
+        await refresh();
+      } catch (error) { toast(error.message); }
+    });
+  }
+  if (editing) {
+    $('dashboard-cancel').addEventListener('click', () => {
+      state.dashboardEditing = false;
+      state.dashboardDraft = null;
+      refresh();
+    });
+    $('widget-add').addEventListener('submit', (event) => {
+      event.preventDefault();
+      const form = new FormData(event.target);
+      const type = String(form.get('type') || 'stats');
+      const title = String(form.get('title') || '').trim();
+      state.dashboardDraft.push({ id: `w${Date.now()}`, type, title: title || (WIDGET_TYPES.find(([t]) => t === type) || ['', type])[1] });
+      refresh();
+    });
+    $('panel').querySelectorAll('button[data-widget-remove]').forEach((b) => b.addEventListener('click', () => {
+      state.dashboardDraft.splice(Number(b.dataset.widgetRemove), 1);
+      refresh();
+    }));
+    $('panel').querySelectorAll('button[data-widget-up]').forEach((b) => b.addEventListener('click', () => {
+      const i = Number(b.dataset.widgetUp);
+      if (i > 0) [state.dashboardDraft[i - 1], state.dashboardDraft[i]] = [state.dashboardDraft[i], state.dashboardDraft[i - 1]];
+      refresh();
+    }));
+    $('panel').querySelectorAll('button[data-widget-down]').forEach((b) => b.addEventListener('click', () => {
+      const i = Number(b.dataset.widgetDown);
+      if (i < state.dashboardDraft.length - 1) [state.dashboardDraft[i + 1], state.dashboardDraft[i]] = [state.dashboardDraft[i], state.dashboardDraft[i + 1]];
+      refresh();
+    }));
+    $('dashboard-save').addEventListener('click', async () => {
+      try {
+        await api(`/dashboards/${selected.id}`, { method: 'PATCH', json: { widgets: state.dashboardDraft } });
+        state.dashboardEditing = false;
+        state.dashboardDraft = null;
+        toast('Dashboard saved');
+        await refresh();
+      } catch (error) { toast(error.message); }
+    });
+  }
+}
+
+// --- Project settings (per section) ----------------------------------------
+
+const SETTINGS_SECTIONS = [
+  ['general', 'General'],
+  ['states', 'States'],
+  ['labels', 'Labels'],
+  ['issue-types', 'Issue types'],
+  ['custom-fields', 'Custom fields'],
+  ['templates', 'Issue templates'],
+  ['integrations', 'Integrations'],
+  ['webhooks', 'Webhooks'],
+  ['auto-archive', 'Auto-archive'],
+  ['members', 'Members and invites'],
+  ['git', 'Git repositories'],
+  ['import-export', 'Import and export'],
+];
+
+async function settingsGeneral(pathKey, project) {
+  const settings = await api(`/projects/${pathKey}/settings`).catch(() => ({}));
+  const content = `
+    <div class="section">
+      <h4>Project details</h4>
+      <form id="project-details" class="stack compact">
+        <label>Name <input name="name" value="${esc(project.name)}" required maxlength="120" /></label>
+        <label>Description <textarea name="description" maxlength="10000">${esc(project.description || '')}</textarea></label>
+        <div class="row"><button type="submit" class="primary">Save project</button></div>
+      </form>
+    </div>
+    <div class="section">
+      <h4>Project settings</h4>
+      <p class="muted">Stored project settings are shown below. Update them with the API or the fields that have forms in other sections.</p>
+      <pre style="margin:0;font-size:12px;white-space:pre-wrap;color:var(--muted-foreground)">${esc(JSON.stringify(settings, null, 2))}</pre>
+    </div>
+    <div class="section">
+      <h4>Archive</h4>
+      <div class="row auto">
+        ${project.archivedAt ? `<button type="button" id="project-restore">Restore project</button>` : `<button type="button" id="project-archive">Archive project</button>`}
+        <span class="muted">Archived projects are read-only.</span>
+      </div>
+    </div>`;
+  const refresh = () => renderProjectSettings().catch((error) => toast(error.message));
+  $('settings-content').innerHTML = content;
+  $('project-details').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    try {
+      const updated = await api(`/projects/${pathKey}`, {
+        method: 'PATCH',
+        json: { name: String(form.get('name') || ''), description: String(form.get('description') || '') },
+      });
+      state.current.project.name = updated.name;
+      state.current.project.description = updated.description;
+      $('project-title').textContent = updated.name;
+      await loadProjects();
+      toast('Project saved');
+      await refresh();
+    } catch (error) { toast(error.message); }
+  });
+  if ($('project-archive')) $('project-archive').addEventListener('click', async () => {
+    if (!window.confirm('Archive this project?')) return;
+    try {
+      await api(`/projects/${pathKey}/archive`, { method: 'POST', json: {} });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  });
+  if ($('project-restore')) $('project-restore').addEventListener('click', async () => {
+    try {
+      await api(`/projects/${pathKey}/restore`, { method: 'POST', json: {} });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  });
+}
+
+async function settingsStates(pathKey) {
+  const columns = (await api(`/projects/${pathKey}/columns`).catch(() => null)) || state.columns;
+  $('settings-content').innerHTML = `
+    <div class="section">
+      <h4>States</h4>
+      <p class="muted">Each state maps to a state type that drives progress and analytics.</p>
+      <div class="stack compact">
+        ${columns.length
+          ? columns.map((c) => `<div class="asset-row"><span><span class="dot ${esc(c.stateType)}" style="display:inline-block;margin-right:6px"></span>${esc(c.name)} <span class="muted">· ${esc(c.stateType)}</span></span><span class="row auto"><button type="button" data-column-rename="${c.id}">Rename</button><button type="button" class="danger" data-column-delete="${c.id}">Delete</button></span></div>`).join('')
+          : '<div class="empty-state">No states yet.</div>'}
+      </div>
+    </div>
+    <div class="section">
+      <h4>Add state</h4>
+      <form id="column-add" class="row">
+        <input name="name" placeholder="State name" required maxlength="80" />
+        <select name="stateType">${['backlog', 'unstarted', 'started', 'completed', 'canceled'].map((t) => `<option value="${t}">${t}</option>`).join('')}</select>
+        <button type="submit" class="primary">Add state</button>
+      </form>
+    </div>`;
+  const refresh = () => renderProjectSettings().catch((error) => toast(error.message));
+  $('column-add').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    try {
+      await api(`/projects/${pathKey}/columns`, { method: 'POST', json: { name: String(form.get('name') || ''), stateType: String(form.get('stateType') || 'unstarted') } });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  });
+  $('settings-content').querySelectorAll('button[data-column-rename]').forEach((b) => b.addEventListener('click', async () => {
+    const column = columns.find((c) => String(c.id) === b.dataset.columnRename);
+    const name = window.prompt('State name', column ? column.name : '');
+    if (!name || !name.trim()) return;
+    try {
+      await api(`/columns/${b.dataset.columnRename}`, { method: 'PATCH', json: { name: name.trim() } });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }));
+  $('settings-content').querySelectorAll('button[data-column-delete]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Delete this state? Issues in it must be moved first.')) return;
+    try {
+      await api(`/columns/${b.dataset.columnDelete}`, { method: 'DELETE' });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }));
+}
+
+async function settingsLabels(pathKey) {
+  const labels = (await api(`/projects/${pathKey}/labels`)) || [];
+  $('settings-content').innerHTML = `
+    <div class="section">
+      <h4>Labels</h4>
+      <div class="stack compact">
+        ${labels.length
+          ? labels.map((l) => `<div class="asset-row"><span><span style="display:inline-block;width:10px;height:10px;border-radius:3px;background:${esc(l.color || '#6b7280')};margin-right:7px"></span>${esc(l.name)}</span><button type="button" class="danger" data-label-delete="${l.id}">Delete</button></div>`).join('')
+          : '<div class="empty-state">No labels yet.</div>'}
+      </div>
+    </div>
+    <div class="section">
+      <h4>Add label</h4>
+      <form id="label-add" class="row">
+        <input name="name" placeholder="Label name" required maxlength="60" />
+        <input name="color" type="color" value="#6366f1" style="max-width:70px" />
+        <button type="submit" class="primary">Add label</button>
+      </form>
+    </div>`;
+  const refresh = () => renderProjectSettings().catch((error) => toast(error.message));
+  $('label-add').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    try {
+      await api(`/projects/${pathKey}/labels`, { method: 'POST', json: { name: String(form.get('name') || ''), color: String(form.get('color') || '#6366f1') } });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  });
+  $('settings-content').querySelectorAll('button[data-label-delete]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Delete this label?')) return;
+    try {
+      await api(`/labels/${b.dataset.labelDelete}`, { method: 'DELETE' });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }));
+}
+
+async function settingsIssueTypes(pathKey) {
+  const types = (await api(`/projects/${pathKey}/issue-types`)) || [];
+  $('settings-content').innerHTML = `
+    <div class="section">
+      <h4>Issue types</h4>
+      <div class="stack compact">
+        ${types.length
+          ? types.map((t) => `<div class="asset-row"><span><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${esc(t.color || '#6b7280')};margin-right:7px"></span>${esc(t.name)}</span><button type="button" class="danger" data-type-delete="${t.id}">Delete</button></div>`).join('')
+          : '<div class="empty-state">No issue types yet.</div>'}
+      </div>
+    </div>
+    <div class="section">
+      <h4>Add issue type</h4>
+      <form id="type-add" class="row">
+        <input name="name" placeholder="Type name" required maxlength="60" />
+        <input name="color" type="color" value="#3b82f6" style="max-width:70px" />
+        <button type="submit" class="primary">Add issue type</button>
+      </form>
+    </div>`;
+  const refresh = () => renderProjectSettings().catch((error) => toast(error.message));
+  $('type-add').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    try {
+      await api(`/projects/${pathKey}/issue-types`, { method: 'POST', json: { name: String(form.get('name') || ''), color: String(form.get('color') || '#3b82f6') } });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  });
+  $('settings-content').querySelectorAll('button[data-type-delete]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Delete this issue type?')) return;
+    try {
+      await api(`/issue-types/${b.dataset.typeDelete}`, { method: 'DELETE' });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }));
+}
+
+async function settingsCustomFields(pathKey) {
+  const fields = (await api(`/projects/${pathKey}/custom-fields`)) || [];
+  const fieldTypes = ['text', 'markdown', 'url', 'number', 'boolean', 'date', 'select', 'multi_select', 'member'];
+  $('settings-content').innerHTML = `
+    <div class="section">
+      <h4>Custom fields</h4>
+      <div class="stack compact">
+        ${fields.length
+          ? fields.map((f) => `<div class="asset-row"><span>${esc(f.name)} <span class="muted">· ${esc(f.fieldType)}</span></span><button type="button" class="danger" data-field-delete="${f.id}">Delete</button></div>`).join('')
+          : '<div class="empty-state">No custom fields yet.</div>'}
+      </div>
+    </div>
+    <div class="section">
+      <h4>Add custom field</h4>
+      <form id="field-add" class="row">
+        <input name="name" placeholder="Field name" required maxlength="120" />
+        <select name="fieldType">${fieldTypes.map((t) => `<option value="${t}">${t}</option>`).join('')}</select>
+        <button type="submit" class="primary">Add field</button>
+      </form>
+    </div>`;
+  const refresh = () => renderProjectSettings().catch((error) => toast(error.message));
+  $('field-add').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    try {
+      await api(`/projects/${pathKey}/custom-fields`, { method: 'POST', json: { name: String(form.get('name') || ''), fieldType: String(form.get('fieldType') || 'text') } });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  });
+  $('settings-content').querySelectorAll('button[data-field-delete]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Delete this field?')) return;
+    try {
+      await api(`/projects/${pathKey}/custom-fields/${b.dataset.fieldDelete}`, { method: 'DELETE' });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }));
+}
+
+async function settingsTemplates(pathKey) {
+  const templates = (await api(`/projects/${pathKey}/issue-templates`)) || [];
+  $('settings-content').innerHTML = `
+    <div class="section">
+      <h4>Issue templates</h4>
+      <div class="stack compact">
+        ${templates.length
+          ? templates.map((t) => `<div class="asset-row"><span><strong>${esc(t.name)}</strong>${t.description ? ` <span class="muted">· ${esc(t.description)}</span>` : ''}</span><button type="button" class="danger" data-template-delete="${t.id}">Delete</button></div>`).join('')
+          : '<div class="empty-state">No templates yet.</div>'}
+      </div>
+    </div>
+    <div class="section">
+      <h4>Add issue template</h4>
+      <form id="template-add" class="stack compact">
+        <input name="name" placeholder="Template name" required maxlength="120" />
+        <input name="description" placeholder="Description" maxlength="2000" />
+        <div class="row"><button type="submit" class="primary">Add template</button></div>
+      </form>
+    </div>`;
+  const refresh = () => renderProjectSettings().catch((error) => toast(error.message));
+  $('template-add').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    try {
+      await api(`/projects/${pathKey}/issue-templates`, { method: 'POST', json: { name: String(form.get('name') || ''), description: String(form.get('description') || '') } });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  });
+  $('settings-content').querySelectorAll('button[data-template-delete]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Delete this template?')) return;
+    try {
+      await api(`/projects/${pathKey}/issue-templates/${b.dataset.templateDelete}`, { method: 'DELETE' });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }));
+}
+
+async function settingsIntegrations(teamId) {
+  const [catalog, existing] = await Promise.all([
+    api(`/teams/${teamId}/integrations/catalog`).catch(() => []),
+    api(`/teams/${teamId}/integrations`).catch(() => []),
+  ]);
+  const providers = (catalog || []).filter((c) => c.kind === 'notify');
+  $('settings-content').innerHTML = `
+    <div class="section">
+      <h4>Connected integrations</h4>
+      <div class="stack compact">
+        ${(existing || []).length
+          ? existing.map((i) => `<div class="asset-row"><span><strong>${esc(i.provider)}</strong>${i.name ? ` <span class="muted">· ${esc(i.name)}</span>` : ''}</span><span class="row auto"><button type="button" data-integration-test="${i.id}">Send test</button><button type="button" class="danger" data-integration-delete="${i.id}">Delete</button></span></div>`).join('')
+          : '<div class="empty-state">No integrations connected yet.</div>'}
+      </div>
+    </div>
+    <div class="section">
+      <h4>Connect an integration</h4>
+      <p class="muted">Pick a provider, follow the steps, then paste its webhook details.</p>
+      <div class="integration-grid">
+        ${providers.map((provider) => `
+          <div class="integration-card">
+            <div class="provider-name">${esc(provider.name || provider.provider)}</div>
+            <p>${esc(provider.description || '')}</p>
+            <button type="button" data-integration-open="${esc(provider.provider)}">Connect ${esc(provider.name || provider.provider)}</button>
+            <form class="stack compact hidden" id="integration-form-${esc(provider.provider)}" data-integration-provider="${esc(provider.provider)}">
+              <p class="muted" style="font-size:12px">${esc(provider.help || '')}</p>
+              <input name="name" placeholder="Display name" value="${esc(provider.name || provider.provider)}" />
+              ${(provider.fields || []).map((f) => `<label>${esc(f.label || f.key)} <input name="config_${esc(f.key)}" placeholder="${esc(f.placeholder || '')}" ${f.required ? 'required' : ''} /></label>`).join('')}
+              <button type="submit" class="primary">Save integration</button>
+            </form>
+          </div>`).join('')}
+      </div>
+    </div>`;
+  const refresh = () => renderProjectSettings().catch((error) => toast(error.message));
+  $('settings-content').querySelectorAll('button[data-integration-open]').forEach((b) => b.addEventListener('click', () => {
+    const form = $('integration-form-' + b.dataset.integrationOpen);
+    if (form) form.classList.toggle('hidden');
+  }));
+  $('settings-content').querySelectorAll('form[data-integration-provider]').forEach((form) => form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const provider = providers.find((p) => p.provider === form.dataset.integrationProvider) || { fields: [] };
+    const data = new FormData(form);
+    const config = {};
+    for (const field of provider.fields || []) {
+      const value = String(data.get('config_' + field.key) || '').trim();
+      if (value) config[field.key] = value;
+    }
+    try {
+      await api(`/teams/${teamId}/integrations`, {
+        method: 'POST',
+        json: { provider: form.dataset.integrationProvider, name: String(data.get('name') || provider.name || provider.provider), config },
+      });
+      toast('Integration connected');
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }));
+  $('settings-content').querySelectorAll('button[data-integration-test]').forEach((b) => b.addEventListener('click', async () => {
+    try {
+      await api(`/teams/${teamId}/integrations/${b.dataset.integrationTest}/test`, { method: 'POST', json: {} });
+      toast('Test message sent');
+    } catch (error) { toast(error.message); }
+  }));
+  $('settings-content').querySelectorAll('button[data-integration-delete]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Delete this integration?')) return;
+    try {
+      await api(`/teams/${teamId}/integrations/${b.dataset.integrationDelete}`, { method: 'DELETE' });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }));
+}
+
+async function settingsWebhooks(pathKey) {
+  const webhooks = (await api(`/projects/${pathKey}/webhooks`)) || [];
+  const events = ['issue.created', 'issue.updated', 'issue.deleted', 'comment.created', '*'];
+  $('settings-content').innerHTML = `
+    <div class="section">
+      <h4>Webhooks</h4>
+      <p class="muted">Each delivery is a POST with JSON <code>{event, data, createdAt}</code> signed with HMAC-SHA256 in <code>x-itsaplan-signature</code> and named in <code>x-itsaplan-event</code>. Failed deliveries retry with backoff.</p>
+      <div class="stack compact">
+        ${webhooks.length
+          ? webhooks.map((w) => `<div class="stack compact" style="border:1px solid var(--border);border-radius:10px;padding:10px">
+              <div class="row spread">
+                <span><strong>${esc(w.name || w.url)}</strong> ${w.name ? `<span class="muted">· ${esc(w.url)}</span>` : ''}</span>
+                <span class="row auto"><span class="tag ${w.enabled ? 'ok' : ''}">${w.enabled ? 'enabled' : 'paused'}</span></span>
+              </div>
+              <div class="muted" style="font-size:12px">Events: ${esc((w.events || []).join(', '))}</div>
+              <div class="row auto" style="flex-wrap:wrap">
+                <button type="button" data-webhook-test="${w.id}">Send test</button>
+                <button type="button" data-webhook-toggle="${w.id}" data-enabled="${w.enabled ? '1' : '0'}">${w.enabled ? 'Pause' : 'Enable'}</button>
+                <button type="button" data-webhook-deliveries="${w.id}">Deliveries</button>
+                <button type="button" class="danger" data-webhook-delete="${w.id}">Delete</button>
+              </div>
+              <div class="stack compact hidden" id="webhook-deliveries-${w.id}"></div>
+            </div>`).join('')
+          : '<div class="empty-state">No webhooks yet.</div>'}
+      </div>
+    </div>
+    <div class="section">
+      <h4>Add webhook</h4>
+      <form id="webhook-add" class="stack compact">
+        <div class="row">
+          <input name="name" placeholder="Name (optional)" maxlength="120" />
+          <input name="url" placeholder="https://example.com/hook" required maxlength="500" />
+        </div>
+        <div class="row" style="flex-wrap:wrap">
+          ${events.map((e) => `<label class="inline"><input type="checkbox" name="event" value="${e}" ${['issue.created', 'issue.updated', 'comment.created'].includes(e) ? 'checked' : ''} /> <span>${esc(e)}</span></label>`).join('')}
+        </div>
+        <div class="row"><button type="submit" class="primary">Add webhook</button></div>
+      </form>
+    </div>`;
+  const refresh = () => renderProjectSettings().catch((error) => toast(error.message));
+  $('webhook-add').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = event.target;
+    const data = new FormData(form);
+    const selected = Array.from(form.querySelectorAll('input[name="event"]:checked')).map((el) => el.value);
+    try {
+      const created = await api(`/projects/${pathKey}/webhooks`, {
+        method: 'POST',
+        json: { name: String(data.get('name') || ''), url: String(data.get('url') || ''), events: selected },
+      });
+      if (created && created.secret) {
+        window.prompt('Copy the signing secret now. It is not shown again.', created.secret);
+      }
+      await refresh();
+    } catch (error) { toast(error.message); }
+  });
+  $('settings-content').querySelectorAll('button[data-webhook-test]').forEach((b) => b.addEventListener('click', async () => {
+    try {
+      const result = await api(`/webhooks/${b.dataset.webhookTest}/test`, { method: 'POST', json: {} });
+      toast(result.status === 'delivered' ? `Delivered (HTTP ${result.responseCode})` : `Delivery failed${result.responseCode ? ` (HTTP ${result.responseCode})` : ''}`);
+    } catch (error) { toast(error.message); }
+  }));
+  $('settings-content').querySelectorAll('button[data-webhook-toggle]').forEach((b) => b.addEventListener('click', async () => {
+    try {
+      await api(`/webhooks/${b.dataset.webhookToggle}`, { method: 'PATCH', json: { enabled: b.dataset.enabled !== '1' } });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }));
+  $('settings-content').querySelectorAll('button[data-webhook-deliveries]').forEach((b) => b.addEventListener('click', async () => {
+    const box = $('webhook-deliveries-' + b.dataset.webhookDeliveries);
+    if (!box) return;
+    box.classList.toggle('hidden');
+    if (box.classList.contains('hidden')) return;
+    box.innerHTML = '<p class="muted">Loading...</p>';
+    try {
+      const deliveries = (await api(`/projects/${pathKey}/webhooks/${b.dataset.webhookDeliveries}/deliveries`)) || [];
+      box.innerHTML = deliveries.length
+        ? deliveries.map((d) => `<div class="asset-row" style="font-size:12px"><span>${esc(d.event)} · ${esc(d.status)}${d.responseCode ? ` · HTTP ${d.responseCode}` : ''}${d.error ? ` · ${esc(d.error)}` : ''}</span><span class="muted">${esc(formatDate(d.createdAt))}</span></div>`).join('')
+        : '<p class="muted">No deliveries yet.</p>';
+    } catch (error) { box.innerHTML = `<p class="error">${esc(error.message)}</p>`; }
+  }));
+  $('settings-content').querySelectorAll('button[data-webhook-delete]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Delete this webhook?')) return;
+    try {
+      await api(`/webhooks/${b.dataset.webhookDelete}`, { method: 'DELETE' });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }));
+}
+
+async function settingsAutoArchive(pathKey) {
+  const archive = (await api(`/projects/${pathKey}/settings/auto-archive`)) || {};
+  $('settings-content').innerHTML = `
+    <div class="section">
+      <h4>Auto-archive</h4>
+      <p class="muted">Automatically archive issues after they stay in a final state. Leave a field empty to turn it off for that state.</p>
+      <form id="archive-form" class="stack compact">
+        <label>Completed after (days) <input name="completedDays" type="number" min="1" max="3650" value="${archive.completedDays ?? ''}" /></label>
+        <label>Canceled after (days) <input name="canceledDays" type="number" min="1" max="3650" value="${archive.canceledDays ?? ''}" /></label>
+        <div class="row"><button type="submit" class="primary">Save auto-archive</button></div>
+      </form>
+    </div>`;
+  $('archive-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    const num = (v) => (String(v || '').trim() ? Number(v) : null);
+    try {
+      await api(`/projects/${pathKey}/settings/auto-archive`, { method: 'PATCH', json: { completedDays: num(form.get('completedDays')), canceledDays: num(form.get('canceledDays')) } });
+      toast('Auto-archive saved');
+    } catch (error) { toast(error.message); }
+  });
+}
+
+async function settingsMembers(pathKey) {
+  const members = (await api(`/projects/${pathKey}/members`)) || [];
+  $('settings-content').innerHTML = `
+    <div class="section">
+      <h4>Project members</h4>
+      <div class="stack compact">
+        ${members.length
+          ? members.map((m) => `<div class="asset-row"><span>${esc(m.name)} <span class="muted">(${esc(m.email)})</span>${m.roleName ? ` · ${esc(m.roleName)}` : ''}</span><span class="row auto"><select data-project-member-role="${esc(m.userId)}" style="width:auto">${['owner', 'member'].map((r) => `<option value="${r}" ${m.role === r ? 'selected' : ''}>${r}</option>`).join('')}</select><button type="button" class="danger" data-del-project-member="${esc(m.userId)}">Remove</button></span></div>`).join('')
+          : '<div class="empty-state">No members yet.</div>'}
+      </div>
+      <form id="project-member-add" class="row">
+        <input name="email" type="email" placeholder="Member email" required />
+        <select name="role"><option value="member">member</option><option value="owner">owner</option></select>
+        <button type="submit" class="primary">Add member</button>
+      </form>
+    </div>
+    <div class="section">
+      <h4>Invite by email</h4>
+      <p class="muted">Send a project invite. If email delivery is off, copy the invite link and share it directly.</p>
+      <form id="invite-add" class="row">
+        <input name="email" type="email" placeholder="Invitee email" required />
+        <select name="role"><option value="member">member</option><option value="owner">owner</option></select>
+        <button type="submit" class="primary">Create invite</button>
+      </form>
+    </div>`;
+  const refresh = () => renderProjectSettings().catch((error) => toast(error.message));
+  $('project-member-add').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    try {
+      await api(`/projects/${pathKey}/members`, { method: 'POST', json: { email: String(form.get('email') || ''), role: String(form.get('role') || 'member') } });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  });
+  $('invite-add').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    try {
+      const invite = await api(`/projects/${pathKey}/invites`, { method: 'POST', json: { email: String(form.get('email') || ''), role: String(form.get('role') || 'member') } });
+      const url = window.location.origin + invite.acceptUrl;
+      window.prompt('Invite link. Copy it and send it to the invitee.', url);
+    } catch (error) { toast(error.message); }
+  });
+  $('settings-content').querySelectorAll('select[data-project-member-role]').forEach((sel) => sel.addEventListener('change', async () => {
+    try {
+      await api(`/projects/${pathKey}/members/${encodeURIComponent(sel.dataset.projectMemberRole)}`, { method: 'PATCH', json: { role: sel.value } });
+      toast('Role updated');
+    } catch (error) { toast(error.message); }
+  }));
+  $('settings-content').querySelectorAll('button[data-del-project-member]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Remove this member?')) return;
+    try {
+      await api(`/projects/${pathKey}/members/${encodeURIComponent(b.dataset.delProjectMember)}`, { method: 'DELETE' });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }));
+}
+
+async function settingsGit(pathKey, teamId) {
+  const repos = (await api(`/projects/${pathKey}/repositories`).catch(() => [])) || [];
+  $('settings-content').innerHTML = `
+    <div class="section">
+      <h4>Repositories for this project</h4>
+      <p class="muted">Link repositories to sync pull requests and link them to issues.</p>
+      <div class="stack compact">
+        ${repos.length
+          ? repos.map((r) => `<div class="asset-row"><span>${esc(r.repository)}</span><span class="row auto"><button type="button" data-repo-sync="${r.id}">Sync PRs</button><button type="button" class="danger" data-repo-delete="${r.id}">Disconnect</button></span></div>`).join('')
+          : '<div class="empty-state">No repositories connected.</div>'}
+      </div>
+      <form id="repo-add" class="row">
+        <input name="repository" placeholder="owner/name" required />
+        <button type="submit" class="primary">Connect repository</button>
+      </form>
+      <div class="row auto"><button type="button" id="open-git-connections">Manage team Git connections</button></div>
+    </div>`;
+  const refresh = () => renderProjectSettings().catch((error) => toast(error.message));
+  $('repo-add').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    try {
+      await api(`/projects/${pathKey}/repositories`, { method: 'POST', json: { repository: String(form.get('repository') || '') } });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  });
+  $('open-git-connections').addEventListener('click', () => {
+    state.manageTeamId = teamId;
+    renderManage('git');
+  });
+  $('settings-content').querySelectorAll('button[data-repo-sync]').forEach((b) => b.addEventListener('click', async () => {
+    try {
+      const result = await api(`/projects/${pathKey}/repositories/${b.dataset.repoSync}/sync`, { method: 'POST', json: {} });
+      toast(`Synced ${result.pulls} PRs, linked ${result.linked}`);
+    } catch (error) { toast(error.message); }
+  }));
+  $('settings-content').querySelectorAll('button[data-repo-delete]').forEach((b) => b.addEventListener('click', async () => {
+    if (!window.confirm('Disconnect this repository?')) return;
+    try {
+      await api(`/projects/${pathKey}/repositories/${b.dataset.repoDelete}`, { method: 'DELETE' });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }));
+}
+
+async function settingsImportExport(pathKey) {
+  const jobs = (await api(`/projects/${pathKey}/import-jobs`).catch(() => [])) || [];
+  $('settings-content').innerHTML = `
+    <div class="section">
+      <h4>Import</h4>
+      <p class="muted">Create an import job from Plane, Linear or Trello. Jobs keep their status and can be paused, resumed or canceled.</p>
+      <div class="stack compact">
+        ${jobs.length
+          ? jobs.map((j) => `<div class="asset-row"><span><strong>${esc(j.source)}</strong> import #${j.id} <span class="muted">· ${esc(j.status)}</span></span><span class="row auto">${j.status === 'pending' ? `<button type="button" data-import-status="${j.id}" data-status="running">Resume</button>` : ''}${j.status === 'running' ? `<button type="button" data-import-status="${j.id}" data-status="paused">Pause</button>` : ''}<button type="button" class="danger" data-import-status="${j.id}" data-status="canceled">Cancel</button></span></div>`).join('')
+          : '<div class="empty-state">No import jobs yet.</div>'}
+      </div>
+      <form id="import-add" class="row">
+        <select name="source"><option value="plane">Plane</option><option value="linear">Linear</option><option value="trello">Trello</option></select>
+        <button type="submit" class="primary">Create import job</button>
+      </form>
+    </div>
+    <div class="section">
+      <h4>Export</h4>
+      <p class="muted">Download this project as JSON, including issues, comments and structure.</p>
+      <div class="row auto"><a class="button" href="/projects/${pathKey}/import-jobs/export" target="_blank" rel="noopener">Download project JSON</a></div>
+    </div>`;
+  const refresh = () => renderProjectSettings().catch((error) => toast(error.message));
+  $('import-add').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    try {
+      await api(`/projects/${pathKey}/import-jobs`, { method: 'POST', json: { source: String(form.get('source') || 'plane') } });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  });
+  $('settings-content').querySelectorAll('button[data-import-status]').forEach((b) => b.addEventListener('click', async () => {
+    try {
+      const action = b.dataset.status === 'running' ? 'resume' : b.dataset.status === 'paused' ? 'pause' : 'cancel';
+      await api(`/import-jobs/${b.dataset.importStatus}/${action}`, { method: 'POST', json: {} });
+      await refresh();
+    } catch (error) { toast(error.message); }
+  }));
+}
+
+async function renderProjectSettings() {
+  const project = state.current.project;
+  const pathKey = encodeURIComponent(project.pathKey);
+  const section = state.settingsSection || 'general';
+  $('panel').innerHTML = `
+    <div class="page">
+      <div class="page-head">
+        <div>
+          <h3>Settings</h3>
+          <p class="muted">Project settings for ${esc(project.name)}.</p>
+        </div>
+      </div>
+      <div class="settings-layout">
+        <nav class="settings-nav">
+          ${SETTINGS_SECTIONS.map(([key, label]) => `<button type="button" class="${key === section ? 'active' : ''}" data-settings-section="${key}">${esc(label)}</button>`).join('')}
+        </nav>
+        <div class="settings-content" id="settings-content"><p class="muted">Loading...</p></div>
+      </div>
+    </div>`;
+  $('panel').querySelectorAll('button[data-settings-section]').forEach((b) => b.addEventListener('click', () => {
+    state.settingsSection = b.dataset.settingsSection;
+    renderProjectSettings().catch((error) => toast(error.message));
+  }));
+  if (section === 'general') await settingsGeneral(pathKey, project);
+  else if (section === 'states') await settingsStates(pathKey);
+  else if (section === 'labels') await settingsLabels(pathKey);
+  else if (section === 'issue-types') await settingsIssueTypes(pathKey);
+  else if (section === 'custom-fields') await settingsCustomFields(pathKey);
+  else if (section === 'templates') await settingsTemplates(pathKey);
+  else if (section === 'integrations') await settingsIntegrations(project.teamId);
+  else if (section === 'webhooks') await settingsWebhooks(pathKey);
+  else if (section === 'auto-archive') await settingsAutoArchive(pathKey);
+  else if (section === 'members') await settingsMembers(pathKey);
+  else if (section === 'git') await settingsGit(pathKey, project.teamId);
+  else if (section === 'import-export') await settingsImportExport(pathKey);
+}
+
+// --- Public pages (share links and invites) --------------------------------
+
+async function renderSharePage(token) {
+  $('app-view').classList.add('hidden');
+  $('auth-view').classList.add('hidden');
+  const view = $('public-view');
+  view.classList.remove('hidden');
+  view.innerHTML = `<div class="public-shell"><div class="public-top"><div class="public-brand"><span class="logo">◆</span> It's a Plan</div></div><div class="public-card"><p class="muted">Loading shared issue...</p></div></div>`;
+  try {
+    const issue = await api(`/share/issue/${encodeURIComponent(token)}`);
+    document.title = `${issue.identifier} · ${issue.title}`;
+    const comments = (issue.comments || [])
+      .map((comment) => `<div class="comment"><div class="comment-meta">${esc(comment.authorName || 'Member')} · ${esc(formatDate(comment.createdAt))}</div><p>${esc(comment.body)}</p></div>`)
+      .join('');
+    view.innerHTML = `
+      <div class="public-shell">
+        <div class="public-top">
+          <div class="public-brand"><span class="logo">◆</span> It's a Plan</div>
+          <span class="tag">Shared issue</span>
+        </div>
+        <article class="public-card">
+          <div class="public-meta">
+            <span class="issue-id">${esc(issue.identifier)}</span>
+            ${issue.priority && issue.priority !== 'none' ? `<span class="pill ${esc(issue.priority)}">${esc(issue.priority)}</span>` : ''}
+            <span class="tag">${esc(issue.projectName || '')}</span>
+            ${issue.columnName ? `<span class="tag">${esc(issue.columnName)}</span>` : ''}
+          </div>
+          <h1>${esc(issue.title)}</h1>
+          ${issue.description ? `<p class="public-description">${esc(issue.description)}</p>` : '<p class="muted">No description.</p>'}
+          ${comments ? `<div class="stack"><h4 style="margin:0;font-size:13px;color:var(--muted-foreground)">Comments</h4>${comments}</div>` : ''}
+        </article>
+        <p class="muted" style="text-align:center;font-size:12px">Shared from It's a Plan.</p>
+      </div>`;
+  } catch (error) {
+    view.innerHTML = `
+      <div class="public-shell">
+        <div class="public-top"><div class="public-brand"><span class="logo">◆</span> It's a Plan</div></div>
+        <div class="public-card"><h1>Link not available</h1><p class="muted">${esc(error.message)}. The link may have expired or been revoked.</p></div>
+      </div>`;
+  }
+}
+
+async function renderInvitePage(token) {
+  $('app-view').classList.add('hidden');
+  $('auth-view').classList.add('hidden');
+  const view = $('public-view');
+  view.classList.remove('hidden');
+  view.innerHTML = `<div class="public-shell"><div class="public-top"><div class="public-brand"><span class="logo">◆</span> It's a Plan</div></div><div class="public-card invite-hero"><p class="muted">Loading invite...</p></div></div>`;
+  let invite;
+  try {
+    invite = await api(`/invites/${encodeURIComponent(token)}`);
+  } catch (error) {
+    view.innerHTML = `
+      <div class="public-shell">
+        <div class="public-top"><div class="public-brand"><span class="logo">◆</span> It's a Plan</div></div>
+        <div class="public-card invite-hero"><h1>Invite not found</h1><p class="muted">${esc(error.message)}</p></div>
+      </div>`;
+    return;
+  }
+  let me = null;
+  try {
+    me = await api('/me');
+  } catch (_) {
+    me = null;
+  }
+  const shellHead = `<div class="public-shell"><div class="public-top"><div class="public-brand"><span class="logo">◆</span> It's a Plan</div></div>`;
+  const renderStatus = (body) => {
+    view.innerHTML = `${shellHead}<div class="public-card invite-hero"><span class="logo">◆</span>${body}</div></div>`;
+  };
+  if (invite.status !== 'pending') {
+    renderStatus(`<h1>Invite ${esc(invite.status)}</h1><p class="muted">This invite is no longer pending.</p>`);
+    return;
+  }
+  document.title = `Join ${invite.projectName} · It's a Plan`;
+  const signedIn = Boolean(me);
+  renderStatus(`
+    <h1>Join ${esc(invite.projectName)}</h1>
+    <p class="muted">${esc(invite.workspaceName)} · project <code>${esc(invite.projectKey)}</code> · role <strong>${esc(invite.role)}</strong></p>
+    <p class="muted">${signedIn ? `Signed in as ${esc(me.email)}.` : `This invite is for ${esc(invite.email)}. Sign in with that account to accept it.`}</p>
+    <div class="invite-actions">
+      ${signedIn
+        ? `<button type="button" class="primary" id="invite-accept">Accept invite</button>`
+        : `<button type="button" class="primary" id="invite-signin">Sign in to accept</button>`}
+      <button type="button" id="invite-reject">Decline</button>
+    </div>`);
+  if ($('invite-signin')) $('invite-signin').addEventListener('click', () => {
+    state.pendingPath = window.location.pathname;
+    $('public-view').classList.add('hidden');
+    showAuth();
+  });
+  if ($('invite-accept')) $('invite-accept').addEventListener('click', async () => {
+    try {
+      const result = await api(`/invites/${encodeURIComponent(token)}/accept`, { method: 'POST', json: {} });
+      window.location.href = '/';
+      return result;
+    } catch (error) {
+      toast(error.message);
+    }
+  });
+  $('invite-reject').addEventListener('click', async () => {
+    if (!window.confirm('Decline this invite?')) return;
+    try {
+      await api(`/invites/${encodeURIComponent(token)}/reject`, { method: 'POST', json: {} });
+      renderStatus('<h1>Invite declined</h1><p class="muted">You can close this page.</p>');
+    } catch (error) { toast(error.message); }
+  });
+}
+
 // --- Start -----------------------------------------------------------------
 
 (async function start() {
+  const path = window.location.pathname;
+  if (path.startsWith('/s/')) {
+    await renderSharePage(decodeURIComponent(path.slice(3)));
+    return;
+  }
+  if (path.startsWith('/invite/')) {
+    await renderInvitePage(decodeURIComponent(path.slice(8)));
+    return;
+  }
+  const themeBtn = $('theme-toggle');
+  if (themeBtn) themeBtn.addEventListener('click', () => {
+    const next = document.documentElement.classList.contains('dark') ? 'light' : 'dark';
+    setTheme(next);
+  });
   const config = await api('/auth-config').catch(() => null);
   if (config && config.hasUsers === false) {
     setAuthTab('signup');
